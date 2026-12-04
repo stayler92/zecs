@@ -26,3 +26,10 @@ Package name `zecs`. Import module name `ecs`. Requires **Zig 0.16.0**.
 - Also run `zig build example` if you touched groups or World init.
 - Do not add `std.debug.print` in tests (Zig 0.16 listen-runner false alarm).
 - 0.x is unstable. Do not tell consumers to pin `main`.
+
+## Git & GitHub workflow
+
+- Never push directly to `main` or force-push any branch.
+- Branch off `main` (`agent/<short-topic>`), commit changes, push the branch, and open a PR with `gh pr create`.
+- Do not edit `.github/workflows/` unless explicitly asked by the human.
+- Use `GH_CONFIG_DIR="$HOME/.config/gh-zecs-agent"` with `gh issue`, `gh pr`, and `gh run` to manage issues, PRs, and CI pipelines.
