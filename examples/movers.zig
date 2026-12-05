@@ -43,8 +43,8 @@ pub fn main() !void {
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 0, .y = 0 });
-    try world.stores.vel.insert(e.id, .{ .dx = 10, .dy = 20 });
+    try world.addComponent(e, &world.stores.pos, .{ .x = 0, .y = 0 });
+    try world.addComponent(e, &world.stores.vel, .{ .dx = 10, .dy = 20 });
 
     try world.tick(0.5);
 

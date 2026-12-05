@@ -8,7 +8,7 @@
 // Adding a command type is one field on the consumer's Queues struct.
 //
 // World.tick sweeps any store with `clearTickScoped` via comptime duck
-// typing (same pattern as tickPressurePass / advance).
+// typing (same pattern as `advance`).
 
 const std = @import("std");
 
