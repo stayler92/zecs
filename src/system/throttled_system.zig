@@ -210,23 +210,22 @@ test "ThrottledSystem compiles for system with no init or setWorld" {
     }
 }
 
-test "ThrottledSystem integrates with World" {
+test "ThrottledSystem integrates with pure-data World" {
     const Stores = struct {
         values: SparseSet(i32),
     };
-    const Systems = struct {
-        throttled: ThrottledSystem(CountSystem, 1.0),
-    };
-    const W = World(Stores, Systems);
+    const W = World(.{ .stores = Stores });
 
-    var world: W = undefined;
-    world.init(testing.allocator);
+    var world = W.init(testing.allocator);
     defer world.deinit();
 
-    // accumulator starts at interval=1.0; each tick of 0.6 crosses the threshold
-    try world.tick(0.6); // 1.0+0.6=1.6 → fires once, remainder 0.6
-    try world.tick(0.6); // 0.6+0.6=1.2 → fires once, remainder 0.2
-    try testing.expectEqual(@as(u32, 2), world.systems.throttled.inner.calls);
+    var throttled = ThrottledSystem(CountSystem, 1.0){};
+    throttled.init(&world);
+
+    // accumulator starts at interval=1.0; each update of 0.6 crosses the threshold
+    throttled.update(0.6); // 1.0+0.6=1.6 → fires once, remainder 0.6
+    throttled.update(0.6); // 0.6+0.6=1.2 → fires once, remainder 0.2
+    try testing.expectEqual(@as(u32, 2), throttled.inner.calls);
 }
 
 // ---- Metrics tests (only meaningful in Debug; zig test runs Debug by default) ----

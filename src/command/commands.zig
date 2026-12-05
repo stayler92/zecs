@@ -1,0 +1,391 @@
+const std = @import("std");
+const constants = @import("../entity/constants.zig");
+const EntityRef = constants.EntityRef;
+const EntityReserver = @import("../entity/reserver.zig").EntityReserver;
+const StoreKind = @import("../store/store_kind.zig").StoreKind;
+
+pub const OpKind = enum(u8) {
+    destroy,
+    add,
+    remove,
+};
+
+pub const Op = struct {
+    kind: OpKind,
+    field_idx: u16,
+    entity: EntityRef,
+    payload_offset: u32,
+};
+
+/// Returns an error message if `SubsetStores` is not a valid struct of stores, else `null`.
+pub fn validateSubsetStoresMessage(comptime SubsetStores: type) ?[]const u8 {
+    const info = @typeInfo(SubsetStores);
+    if (info != .@"struct" or info.@"struct".is_tuple) {
+        return "Commands expects a non-tuple Stores struct (or Empty)";
+    }
+    if (info.@"struct".field_names.len > std.math.maxInt(u16)) {
+        return "Commands supports at most 65535 store fields";
+    }
+    inline for (info.@"struct".field_names, info.@"struct".field_types) |fname, FType| {
+        const valid = switch (@typeInfo(FType)) {
+            .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(FType, "store_kind") and @TypeOf(FType.store_kind) == StoreKind and @hasDecl(FType, "Elem"),
+            else => false,
+        };
+        if (!valid) {
+            return "Commands SubsetStores field '" ++ fname ++ "' must be a SparseSet(T) or Singleton(T)";
+        }
+    }
+    return null;
+}
+
+/// Returns an error message if `SubsetStores` is incompatible with `WorldStores`
+/// (missing entity-store field or mismatched `Elem` type), else `null`.
+pub fn validateFlushCompatibilityMessage(comptime WorldStores: type, comptime SubsetStores: type) ?[]const u8 {
+    const sub_info = @typeInfo(SubsetStores).@"struct";
+    inline for (sub_info.field_names, sub_info.field_types) |fname, SubType| {
+        if (comptime SubType.store_kind == StoreKind.entity_store) {
+            if (!@hasField(WorldStores, fname)) {
+                return "World.flushCommands: target World is missing entity store field '" ++ fname ++ "' declared in Commands";
+            }
+            const WorldFieldType = @FieldType(WorldStores, fname);
+            if (!@hasDecl(WorldFieldType, "store_kind") or WorldFieldType.store_kind != StoreKind.entity_store) {
+                return "World.flushCommands: target World field '" ++ fname ++ "' is not an entity store";
+            }
+            if (WorldFieldType.Elem != SubType.Elem) {
+                return "World.flushCommands: store field '" ++ fname ++ "' Elem mismatch (" ++ @typeName(WorldFieldType.Elem) ++ " vs " ++ @typeName(SubType.Elem) ++ ")";
+            }
+        }
+    }
+    return null;
+}
+
+pub fn validateFlushCompatibility(comptime WorldStores: type, comptime SubsetStores: type) void {
+    if (comptime validateFlushCompatibilityMessage(WorldStores, SubsetStores)) |msg| {
+        @compileError(msg);
+    }
+}
+
+/// Subset-typed deferred structural command buffer.
+///
+/// Records `spawn`, `destroy`, `add`, and `remove` into two compact flat buffers
+/// (`ops` + byte `payload`), keeping `@sizeOf(Commands(SubsetStores))` constant
+/// regardless of how many stores or how large the component types are.
+///
+/// A `Commands(SimStores)` can be flushed into any superset `World` (e.g.
+/// `ServerWorld`, `ClientWorld`, `TestWorld`) via `world.flushCommands(&cmds)`.
+/// `Commands(Empty)` supports `spawn` and `destroy` against any `World`.
+pub fn Commands(comptime SubsetStores: type) type {
+    if (comptime validateSubsetStoresMessage(SubsetStores)) |msg| {
+        @compileError(msg);
+    }
+    const sub_info = @typeInfo(SubsetStores).@"struct";
+
+    return struct {
+        const Self = @This();
+        pub const is_commands = true;
+        pub const StoresType = SubsetStores;
+
+        ops: std.ArrayList(Op) = .empty,
+        payload: std.ArrayList(u8) = .empty,
+        allocator: ?std.mem.Allocator = null,
+        reserver: ?*EntityReserver = null,
+
+        pub const empty: Self = .{};
+
+        pub fn init(allocator: std.mem.Allocator, reserver: ?*EntityReserver) Self {
+            return .{
+                .ops = .empty,
+                .payload = .empty,
+                .allocator = allocator,
+                .reserver = reserver,
+            };
+        }
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.ops.deinit(allocator);
+            self.payload.deinit(allocator);
+        }
+
+        /// Bind allocator and active `EntityReserver` (used by `Schedule` before
+        /// running a stage, or directly by standalone callers).
+        pub fn bind(self: *Self, allocator: std.mem.Allocator, reserver: *EntityReserver) void {
+            self.allocator = allocator;
+            self.reserver = reserver;
+        }
+
+        pub fn bindReserver(self: *Self, reserver: *EntityReserver) void {
+            self.reserver = reserver;
+        }
+
+        pub fn clearRetainingCapacity(self: *Self) void {
+            self.ops.clearRetainingCapacity();
+            self.payload.clearRetainingCapacity();
+        }
+
+        pub fn len(self: *const Self) usize {
+            return self.ops.items.len;
+        }
+
+        pub fn isEmpty(self: *const Self) bool {
+            return self.ops.items.len == 0;
+        }
+
+        /// Reserve a real `EntityRef` immediately via the bound lock-free `EntityReserver`.
+        pub fn spawn(self: *Self) error{TooManyEntities}!EntityRef {
+            const r = self.reserver orelse @panic("Commands.spawn called without a bound EntityReserver; call cmds.bindReserver(world.reserver())");
+            return r.reserve();
+        }
+
+        /// Reserve a real `EntityRef` immediately using an explicit `*EntityReserver`.
+        pub fn spawnWith(self: *Self, reserver: *EntityReserver) error{TooManyEntities}!EntityRef {
+            _ = self;
+            return reserver.reserve();
+        }
+
+        /// Enqueue entity destruction. Applied in emission order during `flushCommands`.
+        pub fn destroy(self: *Self, ref: EntityRef) std.mem.Allocator.Error!void {
+            const alloc = self.allocator orelse @panic("Commands.destroy called without a bound allocator");
+            try self.ops.append(alloc, .{
+                .kind = .destroy,
+                .field_idx = 0,
+                .entity = ref,
+                .payload_offset = 0,
+            });
+        }
+
+        fn resolveFieldIndex(comptime field: anytype) u16 {
+            const name = @tagName(field);
+            inline for (sub_info.field_names, sub_info.field_types, 0..) |fname, FType, idx| {
+                if (comptime std.mem.eql(u8, fname, name)) {
+                    if (comptime FType.store_kind != StoreKind.entity_store) {
+                        @compileError("Commands: field '" ++ name ++ "' is a singleton, not an entity store");
+                    }
+                    return @intCast(idx);
+                }
+            }
+            @compileError("Commands: unknown entity store field '" ++ name ++ "' in " ++ @typeName(SubsetStores));
+        }
+
+        fn FieldElem(comptime field: anytype) type {
+            const idx = resolveFieldIndex(field);
+            return sub_info.field_types[idx].Elem;
+        }
+
+        /// Enqueue a deferred component insert/overwrite for `ref`.
+        /// Zero-sized components push zero payload bytes.
+        /// OOM-safe: reserves both `ops` and `payload` capacity before mutating either.
+        pub fn add(
+            self: *Self,
+            ref: EntityRef,
+            comptime field: anytype,
+            value: FieldElem(field),
+        ) std.mem.Allocator.Error!void {
+            const alloc = self.allocator orelse @panic("Commands.add called without a bound allocator");
+            const field_idx = comptime resolveFieldIndex(field);
+            const Elem = comptime FieldElem(field);
+            const size = @sizeOf(Elem);
+
+            try self.ops.ensureUnusedCapacity(alloc, 1);
+            if (comptime size > 0) {
+                try self.payload.ensureUnusedCapacity(alloc, size);
+            }
+
+            const offset: u32 = if (comptime size > 0) @intCast(self.payload.items.len) else 0;
+            if (comptime size > 0) {
+                self.payload.appendSliceAssumeCapacity(std.mem.asBytes(&value));
+            }
+            self.ops.appendAssumeCapacity(.{
+                .kind = .add,
+                .field_idx = field_idx,
+                .entity = ref,
+                .payload_offset = offset,
+            });
+        }
+
+        /// Enqueue a deferred component removal for `ref`.
+        pub fn remove(
+            self: *Self,
+            ref: EntityRef,
+            comptime field: anytype,
+        ) std.mem.Allocator.Error!void {
+            const alloc = self.allocator orelse @panic("Commands.remove called without a bound allocator");
+            const field_idx = comptime resolveFieldIndex(field);
+            try self.ops.append(alloc, .{
+                .kind = .remove,
+                .field_idx = field_idx,
+                .entity = ref,
+                .payload_offset = 0,
+            });
+        }
+    };
+}
+
+// ====================================================================
+// TESTS
+// ====================================================================
+
+const testing = std.testing;
+const SparseSet = @import("../store/sparse_set.zig").SparseSet;
+const Singleton = @import("../store/singleton.zig").Singleton;
+const world_mod = @import("../world.zig");
+const World = world_mod.World;
+const Empty = world_mod.Empty;
+const FullOwning = @import("../group/group.zig").FullOwning;
+const MergeStructs = @import("../shared/merge_structs.zig").MergeStructs;
+
+const Pos = struct { x: f32, y: f32 };
+const Vel = struct { dx: f32, dy: f32 };
+const AlignedVec = struct { v: @Vector(4, f32) align(16) };
+const ActiveTag = struct {};
+
+const SimStores = struct {
+    pos: SparseSet(Pos),
+    vel: SparseSet(Vel),
+    active: SparseSet(ActiveTag),
+    aligned: SparseSet(AlignedVec),
+};
+
+const RenderStores = struct {
+    tint: SparseSet(u32),
+    frame_counter: Singleton(struct { n: u32 = 0 }),
+};
+
+const ClientStores = MergeStructs(.{ SimStores, RenderStores });
+
+const MoverGroups = struct {
+    movers: FullOwning(.{ .pos, .vel }),
+};
+
+const ClientWorld = World(.{ .stores = ClientStores, .groups = MoverGroups });
+
+test "Commands - constant struct footprint independent of SubsetStores" {
+    try testing.expectEqual(@sizeOf(Commands(Empty)), @sizeOf(Commands(SimStores)));
+    try testing.expectEqual(@sizeOf(Commands(Empty)), @sizeOf(Commands(ClientStores)));
+}
+
+test "Commands - validateFlushCompatibilityMessage catches missing and mismatched fields" {
+    const MissingStores = struct {
+        pos: SparseSet(Pos),
+        nonexistent: SparseSet(u32),
+    };
+    const msg_missing = comptime validateFlushCompatibilityMessage(ClientStores, MissingStores);
+    try testing.expect(msg_missing != null);
+    try testing.expect(std.mem.indexOf(u8, msg_missing.?, "nonexistent") != null);
+
+    const MismatchStores = struct {
+        pos: SparseSet(i32), // wrong Elem type
+    };
+    const msg_mismatch = comptime validateFlushCompatibilityMessage(ClientStores, MismatchStores);
+    try testing.expect(msg_mismatch != null);
+    try testing.expect(std.mem.indexOf(u8, msg_mismatch.?, "pos") != null);
+
+    try testing.expect(comptime validateFlushCompatibilityMessage(ClientStores, SimStores) == null);
+    try testing.expect(comptime validateFlushCompatibilityMessage(ClientStores, Empty) == null);
+}
+
+test "Commands - SimStores flushes into superset ClientWorld, packs groups, handles ZST & align(16)" {
+    var world = ClientWorld.init(testing.allocator);
+    defer world.deinit();
+
+    const doomed = try world.createEntity();
+    try world.addComponent(doomed, .pos, .{ .x = 9, .y = 9 });
+    try world.addComponent(doomed, .vel, .{ .dx = 1, .dy = 1 });
+
+    var cmds = Commands(SimStores).init(testing.allocator, world.reserver());
+    defer cmds.deinit(testing.allocator);
+
+    const spawned = try cmds.spawn();
+    try cmds.add(spawned, .pos, .{ .x = 1, .y = 2 });
+    try cmds.add(spawned, .vel, .{ .dx = 3, .dy = 4 });
+    try cmds.add(spawned, .active, .{});
+    try cmds.add(spawned, .aligned, .{ .v = .{ 1, 2, 3, 4 } });
+    try cmds.destroy(doomed);
+
+    // ZST active added zero bytes beyond Pos + Vel + AlignedVec
+    try testing.expectEqual(@sizeOf(Pos) + @sizeOf(Vel) + @sizeOf(AlignedVec), cmds.payload.items.len);
+
+    try world.flushCommands(&cmds);
+
+    try testing.expect(cmds.isEmpty());
+    try testing.expect(cmds.ops.capacity > 0);
+    try testing.expect(world.isAlive(spawned));
+    try testing.expect(!world.isAlive(doomed));
+
+    try testing.expectEqual(@as(f32, 1), world.getComponent(spawned, .pos).?.x);
+    try testing.expectEqual(@as(f32, 4), world.getComponent(spawned, .vel).?.dy);
+    try testing.expect(world.getComponent(spawned, .active) != null);
+    try testing.expectEqual(@as(f32, 3), world.getComponent(spawned, .aligned).?.v[2]);
+
+    // Group packed on flush, doomed unpacked on destroy
+    const g = world.groupView(.movers).groupSlice();
+    try testing.expectEqual(@as(usize, 1), g.entities.len);
+    try testing.expectEqual(spawned.id, g.entities[0]);
+}
+
+test "Commands(Empty) - spawn and destroy on any World" {
+    var world = ClientWorld.init(testing.allocator);
+    defer world.deinit();
+
+    const existing = try world.createEntity();
+
+    var cmds = Commands(Empty).init(testing.allocator, world.reserver());
+    defer cmds.deinit(testing.allocator);
+
+    const fresh = try cmds.spawn();
+    try cmds.destroy(existing);
+
+    try world.flushCommands(&cmds);
+    try testing.expect(world.isAlive(fresh));
+    try testing.expect(!world.isAlive(existing));
+}
+
+test "Commands - preserves exact emission order and safely skips stale targets" {
+    var world = ClientWorld.init(testing.allocator);
+    defer world.deinit();
+
+    const e = try world.createEntity();
+    const doomed = try world.createEntity();
+
+    var cmds = Commands(SimStores).init(testing.allocator, world.reserver());
+    defer cmds.deinit(testing.allocator);
+
+    // add v1 -> remove -> add v2
+    try cmds.add(e, .pos, .{ .x = 1, .y = 1 });
+    try cmds.remove(e, .pos);
+    try cmds.add(e, .pos, .{ .x = 42, .y = 99 });
+
+    // destroy doomed, then try add & remove targeting doomed -> must safely skip
+    try cmds.destroy(doomed);
+    try cmds.add(doomed, .pos, .{ .x = 7, .y = 7 });
+    try cmds.remove(doomed, .pos);
+
+    try world.flushCommands(&cmds);
+
+    try testing.expectEqual(@as(f32, 42), world.getComponent(e, .pos).?.x);
+    try testing.expectEqual(@as(f32, 99), world.getComponent(e, .pos).?.y);
+    try testing.expect(!world.isAlive(doomed));
+    try testing.expect(!world.stores.pos.contains(doomed.id));
+}
+
+test "Commands - repeated flushes retain capacity with zero leaks" {
+    var world = ClientWorld.init(testing.allocator);
+    defer world.deinit();
+
+    var cmds = Commands(SimStores).init(testing.allocator, null);
+    defer cmds.deinit(testing.allocator);
+
+    var cap_after_first: usize = 0;
+    for (0..5) |round| {
+        cmds.bindReserver(world.reserver());
+        const e = try cmds.spawn();
+        try cmds.add(e, .pos, .{ .x = @floatFromInt(round), .y = 0 });
+        try world.flushCommands(&cmds);
+        if (round == 0) {
+            cap_after_first = cmds.ops.capacity;
+            try testing.expect(cap_after_first > 0);
+        } else {
+            try testing.expectEqual(cap_after_first, cmds.ops.capacity);
+        }
+    }
+    try testing.expectEqual(@as(usize, 5), world.stores.pos.count());
+}
