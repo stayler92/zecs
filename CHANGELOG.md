@@ -8,6 +8,13 @@ public API may change without a major bump. Pin consumers to a tag.
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-05
+
+### Added
+
+- `WorldWithRender`, `WorldWithGroupsAndRender`, and `Empty` for declaring comptime render systems walked by `world.render(frame, alpha)`.
+- `examples/render_observer.zig` demonstrating render systems and `RingBufferedSparseSet` interpolation (`previousSlice` / `currentSlice`) with platform resources kept outside `World`.
+
 ### Changed
 
 - Updated toolchain requirement to **Zig 0.17.0** (migrated `@typeInfo` struct reflection to SoA `field_names`/`field_types`, replaced `**` with `@splat`, `std.meta.Tuple` with `@Tuple`, and cleaned up Zig 0.17 deprecations including `std.ArrayList`, `std.heap.SafeAllocator`, `builtin.mode == .debug`, and `builtin.mode.runtimeSafety()`).
@@ -82,6 +89,7 @@ Initial extract of the raw ECS from
   an ANSI renderer. Planned for 0.2; see [docs/roadmap.md](docs/roadmap.md).
 - Renderer, game systems, templates, HUD.
 
+[0.2.0]: https://github.com/stayler92/zecs/releases/tag/0.2.0
 [0.1.3]: https://github.com/stayler92/zecs/releases/tag/0.1.3
 [0.1.2]: https://github.com/stayler92/zecs/releases/tag/0.1.2
 [0.1.1]: https://github.com/stayler92/zecs/releases/tag/0.1.1

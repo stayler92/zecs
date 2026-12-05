@@ -4,17 +4,17 @@
 
 **zecs** is a comptime-parameterized, data-oriented entity-component-system (ECS) library written in Zig. Entities are numeric IDs paired with generation counters; components are plain data stored in typed, contiguous dense arrays; systems are concrete structs walked in declaration order during `tick`; render systems are concrete structs walked in declaration order during `render`; and optional EnTT-style full-owning groups keep multi-component intersections packed in aligned dense prefixes.
 
-This OpenSpec suite is reverse-engineered as-is from the current repository working tree (**0.1.3** plus uncommitted render-system additions) with `src/` as the authoritative source of truth.
+This OpenSpec suite is reverse-engineered as-is from **zecs 0.2.0** with `src/` as the authoritative source of truth.
 
 ## Tech Stack & Packaging
 
 | Property | Value |
 |---|---|
 | Language & toolchain | Zig **0.17.0** (`minimum_zig_version = "0.17.0"`) |
-| Package name (`build.zig.zon`) | `zecs` (`version = "0.1.3"`) |
+| Package name (`build.zig.zon`) | `zecs` (`version = "0.2.0"`) |
 | Exported module (`build.zig`) | `ecs` (`src/root.zig`) |
 | External dependencies | None (`.dependencies = .{}`) |
-| Stability policy | **0.x unstable** — consumers MUST pin a SemVer tag without `v` prefix (e.g., `#0.1.3`), never `main` |
+| Stability policy | **0.x unstable** — consumers MUST pin a SemVer tag without `v` prefix (e.g., `#0.2.0`), never `main` |
 | License | MIT |
 
 ## Non-Negotiable Architectural Constraints

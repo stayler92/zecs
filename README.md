@@ -18,7 +18,7 @@ IdleGenerator still vendors its own copy; a consume PR is a follow-up.
 
 ```zig
 // build.zig.zon — after:
-//   zig fetch --save git+https://github.com/stayler92/zecs#0.1.3
+//   zig fetch --save git+https://github.com/stayler92/zecs#0.2.0
 ```
 
 ```zig
@@ -167,7 +167,7 @@ store panics in safe builds; use `world.clearGroup(.movers)`.
 | [docs/04-commands.md](docs/04-commands.md) | Tick-scoped command queues |
 | [docs/05-groups.md](docs/05-groups.md) | Full-owning groups |
 | [docs/appendix-store-backends.md](docs/appendix-store-backends.md) | Alternate sparse-set backends |
-| [docs/roadmap.md](docs/roadmap.md) | Scene / Platform (0.2) |
+| [docs/roadmap.md](docs/roadmap.md) | Scene / Platform (planned) |
 
 ## License
 
