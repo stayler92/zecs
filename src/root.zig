@@ -1,4 +1,4 @@
-//! zecs — comptime Zig ECS (sparse-set, EnTT-style full-owning groups).
+//! zecs — comptime Zig ECS (paged sparse-set, EnTT-style full-owning groups).
 //!
 //! Import as `@import("ecs")`. Package name in `build.zig.zon` is `zecs`.
 const std = @import("std");
@@ -15,23 +15,15 @@ pub const EntityRef = @import("entity/constants.zig").EntityRef;
 pub const isAlive = @import("entity/constants.zig").isAlive;
 pub const getComponent = @import("entity/constants.zig").getComponent;
 
+pub const StoreKind = @import("store/store_kind.zig").StoreKind;
 pub const SparseSet = @import("store/sparse_set.zig").SparseSet;
 pub const GroupHook = @import("store/sparse_set.zig").GroupHook;
+pub const Singleton = @import("store/singleton.zig").Singleton;
 
 pub const FullOwning = @import("group/group.zig").FullOwning;
 pub const FullOwningGroup = @import("group/group.zig").FullOwningGroup;
 
-pub const DenseSparseSet = @import("store/dense_sparse_set.zig").DenseSparseSet;
-pub const RingBufferedSparseSet = @import("store/ring_buffered_sparse_set.zig").RingBufferedSparseSet;
-pub const DoubleBufferedSparseSet = @import("store/double_buffer_sparse_set.zig").DoubleBufferedSparseSet;
-
-pub const ComponentStore = @import("store/component_store.zig").ComponentStore;
-pub const sparseSetStore = @import("store/component_store.zig").sparseSetStore;
-pub const denseSparseSetStore = @import("store/component_store.zig").denseSparseSetStore;
-pub const ringBufferedSparseSetStore = @import("store/component_store.zig").ringBufferedSparseSetStore;
-
-pub const SingletonStore = @import("store/singleton_store.zig").SingletonStore;
-pub const SlidingWindow = @import("store/sliding_window.zig").SlidingWindow;
+pub const SlidingWindow = @import("shared/sliding_window.zig").SlidingWindow;
 
 pub const query = @import("query/query.zig").query;
 pub const queryExclude = @import("query/query.zig").queryExclude;

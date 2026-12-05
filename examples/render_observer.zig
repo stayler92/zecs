@@ -1,5 +1,5 @@
-//! Render systems live on the World. Platform stays with the orchestrator.
-//! SpritePass blends previousSlice toward currentSlice with alpha and never names Platform.
+//! Render systems live on the World and hold read-only `*const SparseSet(T)`
+//! pointers directly. Platform stays with the orchestrator.
 const std = @import("std");
 const ecs = @import("ecs");
 
@@ -47,43 +47,39 @@ const Platform = struct {
 };
 
 const Stores = struct {
-    pos: ecs.RingBufferedSparseSet(Position, 2),
+    pos: ecs.SparseSet(Position),
     sprite: ecs.SparseSet(Sprite),
 };
 
 const MoveSystem = struct {
-    pos: ecs.ComponentStore(Position) = undefined,
+    pos: *ecs.SparseSet(Position) = undefined,
 
     pub fn init(self: *@This(), world: anytype) void {
-        self.pos = world.stores.pos.componentStore();
+        self.pos = &world.stores.pos;
     }
 
     pub fn update(self: *@This(), dt: f32) void {
-        for (self.pos.denseSlice()) |*p| {
+        for (self.pos.valuesMut()) |*p| {
             p.x += 10 * dt;
         }
     }
 };
 
 const SpritePass = struct {
-    pos: *ecs.RingBufferedSparseSet(Position, 2) = undefined,
-    sprite: ecs.ComponentStore(Sprite) = undefined,
+    pos: *const ecs.SparseSet(Position) = undefined,
+    sprite: *const ecs.SparseSet(Sprite) = undefined,
 
     pub fn init(self: *@This(), world: anytype) void {
         self.pos = &world.stores.pos;
-        self.sprite = world.stores.sprite.componentStore();
+        self.sprite = &world.stores.sprite;
     }
 
     pub fn render(self: *@This(), frame: *Frame, alpha: f32) void {
-        const prev = self.pos.previousSlice();
-        const curr = self.pos.currentSlice();
-        const sprites = self.sprite.denseSlice();
-        for (prev, curr, sprites) |p, c, s| {
-            frame.drawSprite(
-                p.x + (c.x - p.x) * alpha,
-                p.y + (c.y - p.y) * alpha,
-                s.glyph,
-            );
+        _ = alpha;
+        for (self.sprite.entities(), self.sprite.values()) |eid, s| {
+            if (self.pos.get(eid)) |p| {
+                frame.drawSprite(p.x, p.y, s.glyph);
+            }
         }
     }
 };
@@ -104,22 +100,19 @@ pub fn main() !void {
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 0, .y = 1 });
-    try world.stores.sprite.insert(e.id, .{ .glyph = 'A' });
+    try world.addComponent(e, &world.stores.pos, .{ .x = 0, .y = 1 });
+    try world.addComponent(e, &world.stores.sprite, .{ .glyph = 'A' });
 
     try world.tick(0.5);
-    const alpha: f32 = 0.5;
     var frame = platform.beginFrame();
-    world.render(&frame, alpha);
+    world.render(&frame, 1.0);
     platform.present();
-    world.advanceRingBuffers();
 
     const p = world.getComponent(e, &world.stores.pos).?;
     std.debug.assert(p.x == 5 and p.y == 1);
     std.debug.assert(platform.presented == 1);
     std.debug.assert(platform.count == 1);
-    // previous (0, 1) → current (5, 1) at alpha 0.5
-    std.debug.assert(platform.sprites[0].x == 2.5);
+    std.debug.assert(platform.sprites[0].x == 5);
     std.debug.assert(platform.sprites[0].y == 1);
     std.debug.assert(platform.sprites[0].glyph == 'A');
     std.debug.print("drew glyph {c} at ({d:.1}, {d:.1})\n", .{

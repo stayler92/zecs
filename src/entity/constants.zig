@@ -1,5 +1,4 @@
 const std = @import("std");
-const ComponentStore = @import("../store/component_store.zig").ComponentStore;
 
 /// Entity ID type — change to u64 if you need more than 4 billion entities
 pub const EntityIdType = u32;
@@ -33,7 +32,56 @@ pub fn isAlive(generations: *const std.ArrayList(GenerationType), ref: EntityRef
     return generations.items[ref.id] == ref.gen;
 }
 
-pub fn getComponent(comptime T: type, generations: *const std.ArrayList(GenerationType), ref: EntityRef, store: ComponentStore(T)) ?*T {
+/// Stale-checked component lookup against any concrete entity store pointer
+/// (`*SparseSet(T)` returns `?*T`; `*const SparseSet(T)` returns `?*const T`).
+pub fn getComponent(
+    generations: *const std.ArrayList(GenerationType),
+    ref: EntityRef,
+    store: anytype,
+) StoreLookupReturn(@TypeOf(store)) {
     if (!isAlive(generations, ref)) return null;
-    return store.get(ref.id);
+    const ptr_info = @typeInfo(@TypeOf(store)).pointer;
+    if (comptime ptr_info.attrs.@"const") {
+        return store.get(ref.id);
+    } else {
+        return store.getMut(ref.id);
+    }
+}
+
+fn StoreLookupReturn(comptime StorePtr: type) type {
+    const info = @typeInfo(StorePtr);
+    if (info != .pointer) @compileError("getComponent expects a pointer to an entity store, got " ++ @typeName(StorePtr));
+    const Elem = info.pointer.child.Elem;
+    return if (info.pointer.attrs.@"const") ?*const Elem else ?*Elem;
+}
+
+// ====================================================================
+// TESTS
+// ====================================================================
+
+const testing = std.testing;
+const SparseSet = @import("../store/sparse_set.zig").SparseSet;
+
+test "getComponent - supports both mutable and const SparseSet pointers" {
+    var gens: std.ArrayList(GenerationType) = .empty;
+    defer gens.deinit(testing.allocator);
+    try gens.append(testing.allocator, 0);
+
+    var store: SparseSet(i32) = .empty;
+    defer store.deinit(testing.allocator);
+    try store.insert(testing.allocator, 0, 42);
+
+    const ref: EntityRef = .{ .id = 0, .gen = 0 };
+
+    const mut_ptr = getComponent(&gens, ref, &store).?;
+    mut_ptr.* = 99;
+
+    const const_store: *const SparseSet(i32) = &store;
+    const const_ptr = getComponent(&gens, ref, const_store).?;
+    try testing.expectEqual(@as(i32, 99), const_ptr.*);
+
+    // Stale generation returns null
+    const stale: EntityRef = .{ .id = 0, .gen = 1 };
+    try testing.expect(getComponent(&gens, stale, &store) == null);
+    try testing.expect(getComponent(&gens, stale, const_store) == null);
 }

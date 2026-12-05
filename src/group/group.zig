@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const EntityIdType = @import("../entity/constants.zig").EntityIdType;
 const SparseSet = @import("../store/sparse_set.zig").SparseSet;
 const GroupHook = @import("../store/sparse_set.zig").GroupHook;
+const StoreKind = @import("../store/store_kind.zig").StoreKind;
 
 // ---------------------------------------------------------------------------
 // FullOwning — comptime marker for Groups declaration fields
@@ -60,8 +61,6 @@ pub fn validateGroupsMessage(comptime Stores: type, comptime Groups: type) ?[]co
     const g_info = @typeInfo(Groups);
     if (g_info != .@"struct") return "Groups must be a struct";
 
-    // Collect owned field → group name for exclusivity.
-    // Max: number of Stores fields.
     const max_owned = @typeInfo(Stores).@"struct".field_names.len;
     var owned_names: [max_owned][]const u8 = undefined;
     var owned_by: [max_owned][]const u8 = undefined;
@@ -76,16 +75,13 @@ pub fn validateGroupsMessage(comptime Stores: type, comptime Groups: type) ?[]co
             return "FullOwning group '" ++ gname ++ "' requires at least 2 fields";
         }
         inline for (owned) |fname| {
-            // Exists on Stores?
             if (!@hasField(Stores, fname)) {
                 return "Group '" ++ gname ++ "' owns unknown Stores field '" ++ fname ++ "'";
             }
-            // Must be SparseSet(T)
             const StoreType = @FieldType(Stores, fname);
-            if (!isSparseSetType(StoreType)) {
-                return "Group '" ++ gname ++ "' field '" ++ fname ++ "' must be SparseSet(T)";
+            if (!isEntityStoreType(StoreType)) {
+                return "Group '" ++ gname ++ "' field '" ++ fname ++ "' must be an entity store (SparseSet(T))";
             }
-            // Exclusive ownership
             var dup = false;
             for (owned_names[0..owned_count], owned_by[0..owned_count]) |oname, ogroup| {
                 if (std.mem.eql(u8, oname, fname)) {
@@ -114,13 +110,13 @@ pub fn validateGroups(comptime Stores: type, comptime Groups: type) void {
     }
 }
 
-fn isSparseSetType(comptime StoreType: type) bool {
-    // SparseSet(T) always exports Elem and has sparse/entity_ids/values/group_hook.
+fn isEntityStoreType(comptime StoreType: type) bool {
+    if (!@hasDecl(StoreType, "store_kind")) return false;
+    if (StoreType.store_kind != StoreKind.entity_store) return false;
     if (!@hasDecl(StoreType, "Elem")) return false;
     if (!@hasField(StoreType, "group_hook")) return false;
-    if (!@hasField(StoreType, "entity_ids")) return false;
-    if (!@hasField(StoreType, "values")) return false;
     if (!@hasDecl(StoreType, "swapDense")) return false;
+    if (!@hasDecl(StoreType, "indexOf")) return false;
     return true;
 }
 
@@ -175,7 +171,7 @@ pub fn FullOwningGroup(comptime Stores: type, comptime Groups: type, comptime gr
         var field_names: [n_fields][]const u8 = undefined;
         var field_types: [n_fields]type = undefined;
         field_names[0] = "entities";
-        field_types[0] = []EntityIdType;
+        field_types[0] = []const EntityIdType;
         for (names, 0..) |fname, i| {
             field_names[i + 1] = fname;
             field_types[i + 1] = []@FieldType(Stores, fname).Elem;
@@ -194,18 +190,20 @@ pub fn FullOwningGroup(comptime Stores: type, comptime Groups: type, comptime gr
             return self.size_ptr.*;
         }
 
-        /// Packed prefix of every owned store plus entity ids. Size is read
-        /// once; all slices have that length. Re-derived each call.
+        /// Packed prefix of every owned store plus immutable entity ids. Size is
+        /// read once; all slices have that length. Re-derived each call.
         pub fn groupSlice(self: Self) Slice {
             const n = self.size();
             var out: Slice = undefined;
             const first = &@field(self.stores.*, names[0]);
-            std.debug.assert(n <= first.entity_ids.items.len);
-            out.entities = first.entity_ids.items[0..n];
+            const first_entities = first.entities();
+            std.debug.assert(n <= first_entities.len);
+            out.entities = first_entities[0..n];
             inline for (names) |fname| {
                 const store = &@field(self.stores.*, fname);
-                std.debug.assert(n <= store.values.items.len);
-                @field(out, fname) = store.values.items[0..n];
+                const vals = store.valuesMut();
+                std.debug.assert(n <= vals.len);
+                @field(out, fname) = vals[0..n];
             }
             return out;
         }
@@ -232,7 +230,6 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
 
             pub fn groupSizePtr(self: *Self, comptime _: usize) *usize {
                 _ = self;
-                // Empty Groups has no sizes; unreachable if groupView validates.
                 unreachable;
             }
         };
@@ -248,7 +245,7 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             inline for (g_info.field_types, 0..) |GType, gi| {
                 const owned = GType.owned_fields;
                 inline for (owned, 0..) |fname, fi| {
-                    const field_id: u32 = @intCast(gi * 64 + fi); // unique enough
+                    const field_id: u32 = @intCast(gi * 64 + fi);
                     const store = &@field(self.stores.*, fname);
                     store.group_hook = GroupHook{
                         .ctx = self,
@@ -267,7 +264,7 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
         pub fn clearGroupByIndex(self: *Self, comptime group_idx: usize) void {
             const owned = g_info.field_types[group_idx].owned_fields;
             inline for (owned) |fname| {
-                @field(self.stores.*, fname).clearUnchecked();
+                @field(self.stores.*, fname).clearRetainingCapacityUnchecked();
             }
             self.sizes[group_idx] = 0;
         }
@@ -311,10 +308,10 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             const idx = primary.indexOf(entity_id) orelse return;
             if (idx < size) return; // already a member
 
-            // Incomplete membership → leave outside prefix.
+            // Incomplete membership -> leave outside prefix.
             inline for (owned) |fname| {
                 if (comptime std.mem.eql(u8, fname, field_name)) continue;
-                if (!@field(self.stores.*, fname).has(entity_id)) return;
+                if (!@field(self.stores.*, fname).contains(entity_id)) return;
             }
 
             // Pack: swap entity into dense slot `size` on every owned store.
@@ -378,14 +375,13 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
                     first_idx = eidx;
                 }
             }
-            // Prefix entity ids must match across stores.
             var i: usize = 0;
             while (i < size) : (i += 1) {
                 const first_store = &@field(self.stores.*, owned[0]);
-                const eid = first_store.entity_ids.items[i];
+                const eid = first_store.entities()[i];
                 inline for (owned) |fname| {
                     const store = &@field(self.stores.*, fname);
-                    if (store.entity_ids.items[i] != eid) {
+                    if (store.entities()[i] != eid) {
                         std.debug.panic("group prefix entity mismatch at {d} on '{s}'", .{ i, fname });
                     }
                 }
@@ -399,15 +395,20 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
 // ====================================================================
 
 const testing = std.testing;
+const Singleton = @import("../store/singleton.zig").Singleton;
 
 const Pos = struct { x: f32, y: f32 };
 const Vel = struct { dx: f32, dy: f32 };
 const Sprite = struct { id: u32 };
+const ActiveTag = struct {};
+const TestWallet = struct { gold: u32 = 0 };
 
 const TestStores = struct {
     pos: SparseSet(Pos),
     vel: SparseSet(Vel),
     sprite: SparseSet(Sprite),
+    active: SparseSet(ActiveTag),
+    wallet: Singleton(TestWallet),
 };
 
 test "FullOwning - extract owned_fields" {
@@ -430,6 +431,14 @@ test "validateGroupsMessage - valid full-owning group" {
     try testing.expect(msg == null);
 }
 
+test "validateGroupsMessage - rejects singleton field in group" {
+    const Groups = struct {
+        bad: FullOwning(.{ .pos, .wallet }),
+    };
+    const msg = comptime validateGroupsMessage(TestStores, Groups);
+    try testing.expect(msg != null);
+}
+
 test "validateGroupsMessage - double-own rejected" {
     const Groups = struct {
         movers: FullOwning(.{ .pos, .vel }),
@@ -441,8 +450,6 @@ test "validateGroupsMessage - double-own rejected" {
 }
 
 test "validateGroupsMessage - single-field group rejected by FullOwning" {
-    // FullOwning itself @compileError on <2 fields. Validation path that
-    // receives a hand-rolled 1-field marker still rejects.
     const OneField = struct {
         pub const owned_fields: []const []const u8 = &.{"pos"};
         pub const is_full_owning_group = true;
@@ -479,38 +486,43 @@ test "findGroupIndexByName - matches Groups field name" {
     try testing.expect(miss == null);
 }
 
-test "FullOwningGroup - groupSlice lengths equal size and re-derive" {
+test "FullOwningGroup - groupSlice lengths equal size, entities is const, supports ZST tags" {
     const Groups = struct {
-        movers: FullOwning(.{ .pos, .vel }),
+        active_pos: FullOwning(.{ .pos, .active }),
     };
     var stores: TestStores = .{
-        .pos = SparseSet(Pos).init(testing.allocator),
-        .vel = SparseSet(Vel).init(testing.allocator),
-        .sprite = SparseSet(Sprite).init(testing.allocator),
+        .pos = .empty,
+        .vel = .empty,
+        .sprite = .empty,
+        .active = .empty,
+        .wallet = Singleton(TestWallet).init(testing.allocator),
     };
     defer {
-        stores.pos.deinit();
-        stores.vel.deinit();
-        stores.sprite.deinit();
+        stores.pos.deinit(testing.allocator);
+        stores.vel.deinit(testing.allocator);
+        stores.sprite.deinit(testing.allocator);
+        stores.active.deinit(testing.allocator);
+        stores.wallet.deinit(testing.allocator);
     }
 
-    var size: usize = 0;
-    const View = FullOwningGroup(TestStores, Groups, .movers);
-    const view: View = .{ .stores = &stores, .size_ptr = &size };
+    var rt: GroupRuntime(TestStores, Groups) = .{ .stores = &stores };
+    rt.wireHooks();
 
-    try stores.pos.insert(1, .{ .x = 1, .y = 2 });
-    try stores.vel.insert(1, .{ .dx = 3, .dy = 4 });
-    // Manually pack for unit test of the view only.
-    size = 1;
+    const View = FullOwningGroup(TestStores, Groups, .active_pos);
+    const view: View = .{ .stores = &stores, .size_ptr = rt.groupSizePtr(0) };
 
+    try stores.pos.insert(testing.allocator, 1, .{ .x = 1, .y = 2 });
+    try testing.expectEqual(@as(usize, 0), view.size());
+
+    try stores.active.insert(testing.allocator, 1, .{});
     const g = view.groupSlice();
+    try testing.expectEqual([]const EntityIdType, @TypeOf(g.entities));
     try testing.expectEqual(@as(usize, 1), view.size());
     try testing.expectEqual(@as(usize, 1), g.pos.len);
-    try testing.expectEqual(@as(usize, 1), g.vel.len);
+    try testing.expectEqual(@as(usize, 1), g.active.len);
     try testing.expectEqual(@as(usize, 1), g.entities.len);
     try testing.expectEqual(@as(f32, 1), g.pos[0].x);
-    try testing.expectEqual(@as(f32, 3), g.vel[0].dx);
 
     view.groupSlice().pos[0].x = 99;
-    try testing.expectEqual(@as(f32, 99), stores.pos.getConst(1).?.x);
+    try testing.expectEqual(@as(f32, 99), stores.pos.get(1).?.x);
 }

@@ -1,5 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const SparseSet = @import("store/sparse_set.zig").SparseSet;
+const Singleton = @import("store/singleton.zig").Singleton;
+const StoreKind = @import("store/store_kind.zig").StoreKind;
 const constants = @import("entity/constants.zig");
 const EntityIdType = constants.EntityIdType;
 const GenerationType = constants.GenerationType;
@@ -15,8 +18,8 @@ const group_mod = @import("group/group.zig");
 // Zig has no default type parameters. `Empty` is the shared zero-field
 // struct for "no groups" and "no render systems".
 //
-//   Stores        - struct whose fields are component stores (SparseSet,
-//                   DenseSparseSet, RingBufferedSparseSet, singleton stores).
+//   Stores        - struct whose fields are component stores (SparseSet(T),
+//                   Singleton(T), or helper stores like CommandQueues / InputState).
 //   Systems       - struct whose fields are concrete system instances.
 //   Groups        - struct of FullOwning(.{ .field, ... }) markers.
 //   RenderSystems - struct whose fields are concrete render-system instances.
@@ -30,29 +33,9 @@ const group_mod = @import("group/group.zig");
 //
 // Do not copy World after init.
 //
-// Systems declare ComponentStore(T) fields for per-entity component stores
-// and bind them via the concrete store's `.componentStore()` method in
-// `init`. Singleton / InputState / CommandQueues stay as concrete pointers
-// (not vtable-erased). Full-owning groups bind via
-// `world.groupView(.movers)` in the same phase.
-//
-//   pub const MySystem = struct {
-//       things: ComponentStore(Thing) = undefined,
-//       pub fn init(self: *@This(), world: anytype) void {
-//           self.things = world.stores.things.componentStore();
-//       }
-//       pub fn update(self: *@This(), dt: f32) void { ... }
-//   };
-//
-// Typical frame (the orchestrator owns input and platform resources):
-//
-//   try input_src.poll(&world.stores.input_state); // optional
-//   try world.tick(dt);              // memory-pressure pass + systems.update(dt)
-//   var frame = platform.beginFrame();
-//   world.render(&frame, alpha);    // render systems; alpha blends previous → current
-//   platform.present();
-//   world.advanceRingBuffers();     // no-op unless a store declares advance()
-//
+// Systems declare concrete `*SparseSet(T)` / `*const SparseSet(T)` and
+// `*Singleton(T)` / `*const Singleton(T)` pointers directly and bind them in
+// `init(self, world)`. Full-owning groups bind via `world.groupView(.movers)`.
 
 /// Shared zero-field struct. Pass this wherever a world has no groups or no
 /// render systems. Each anonymous `struct {}` would be a distinct type.
@@ -126,7 +109,7 @@ fn makeWorld(
         pub fn init(self: *Self, allocator: std.mem.Allocator) void {
             var stores: Stores = undefined;
             inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
-                @field(stores, fname) = FType.init(allocator);
+                @field(stores, fname) = initStoreField(FType, allocator);
             }
             var systems: Systems = undefined;
             inline for (sys_info.field_names) |fname| {
@@ -149,11 +132,37 @@ fn makeWorld(
             self.bind();
         }
 
+        fn initStoreField(comptime FType: type, allocator: std.mem.Allocator) FType {
+            if (comptime @hasDecl(FType, "store_kind")) {
+                return switch (FType.store_kind) {
+                    .entity_store => FType.empty,
+                    .singleton => FType.init(allocator),
+                };
+            }
+            if (comptime @hasDecl(FType, "init")) {
+                return FType.init(allocator);
+            }
+            if (comptime @hasDecl(FType, "empty")) {
+                return FType.empty;
+            }
+            return .{};
+        }
+
+        fn deinitStoreField(comptime FType: type, field_ptr: *FType, allocator: std.mem.Allocator) void {
+            if (comptime @hasDecl(FType, "deinit")) {
+                const param_types = @typeInfo(@TypeOf(FType.deinit)).@"fn".param_types;
+                if (comptime param_types.len == 2) {
+                    field_ptr.deinit(allocator);
+                } else if (comptime param_types.len == 1) {
+                    field_ptr.deinit();
+                } else {
+                    @compileError("Unsupported deinit signature on store type " ++ @typeName(FType));
+                }
+            }
+        }
+
         // Bind group hooks + system store pointers to self.stores. Only after
         // self.* is the caller's live World (no further moves).
-        //
-        // Each system receives the world pointer (anytype) so it can access
-        // both world.stores and world-level fields (generations, etc.) in one call.
         fn bind(self: *Self) void {
             self.groups.stores = &self.stores;
             self.groups.wireHooks();
@@ -182,7 +191,7 @@ fn makeWorld(
         }
 
         /// Clear every owned store of a named group and reset its size to 0.
-        /// Safe alternative to SparseSet.clear on a hooked store.
+        /// Safe alternative to SparseSet.clearRetainingCapacity on a hooked store.
         pub fn clearGroup(self: *Self, comptime group_name: anytype) void {
             const name = @tagName(group_name);
             const g_names = @typeInfo(Groups).@"struct".field_names;
@@ -198,15 +207,13 @@ fn makeWorld(
         pub fn deinit(self: *Self) void {
             self.recycled.deinit(self.allocator);
             self.generations.deinit(self.allocator);
-            inline for (stores_info.field_names) |fname| {
-                @field(self.stores, fname).deinit();
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                deinitStoreField(FType, &@field(self.stores, fname), self.allocator);
             }
         }
 
-        // Rotate the write index on every store that declares `advance`
-        // (RingBufferedSparseSet, DoubleBufferedSparseSet). The orchestrator
-        // calls this after render and before the next tick. Stores without
-        // an `advance` method are skipped at comptime.
+        // Rotate buffers on any specialized store that declares `advance`.
+        // Stores without an `advance` method are skipped at comptime.
         pub fn advanceRingBuffers(self: *Self) void {
             inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
                 if (comptime @hasDecl(FType, "advance")) {
@@ -215,32 +222,9 @@ fn makeWorld(
             }
         }
 
-        // Pre-tick growth pass. Each store implements its own policy via
-        // tickPressurePass(entity_budget). Stores without it (singletons,
-        // command queues, input state) are skipped at comptime.
-        //
-        // entity_budget = next_entity: the count of allocated entity IDs. Stores
-        // that must cover the full ID range (DenseSparseSet) use this to extend
-        // their sparse array; stores that self-manage their sparse index ignore it.
-        pub fn runMemoryPressurePass(self: *Self) !void {
-            const budget: EntityIdType = self.next_entity;
-            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
-                if (comptime @hasDecl(FType, "tickPressurePass")) {
-                    try @field(self.stores, fname).tickPressurePass(budget);
-                }
-            }
-        }
-
         // Call each system's update(dt) in declaration order, then clear
-        // tick-scoped command queues. Producers emit before handlers (by
-        // declaration order in the user's Systems struct); the post-tick
-        // sweep guarantees no command leaks to the next tick.
-        //
-        // Any store with `clearTickScoped` is swept (duck-typed, same
-        // pattern as tickPressurePass / advance). CommandQueues implements
-        // this; other stores skip at comptime.
+        // tick-scoped command queues.
         pub fn tick(self: *Self, dt: f32) !void {
-            try self.runMemoryPressurePass();
             inline for (sys_info.field_names) |fname| {
                 @field(self.systems, fname).update(dt);
             }
@@ -252,9 +236,6 @@ fn makeWorld(
         }
 
         // Call each render system's render(frame, alpha) in declaration order.
-        // The orchestrator builds the frame from platform resources and
-        // supplies alpha (0 = previous sample, 1 = current). This walk
-        // forwards both. Runs after tick and before advanceRingBuffers.
         pub fn render(self: *Self, frame: anytype, alpha: f32) void {
             if (render_info.field_names.len == 0) return;
             inline for (render_info.field_names) |fname| {
@@ -262,10 +243,7 @@ fn makeWorld(
             }
         }
 
-        // Allocate a new entity, reusing recycled ids when available. The
-        // returned EntityRef carries the current generation for the id;
-        // callers can pass it across ticks/systems and validate via
-        // isAlive / getComponent before mutation.
+        // Allocate a new entity, reusing recycled ids when available.
         pub fn createEntity(self: *Self) !EntityRef {
             if (self.recycled.items.len > 0) {
                 const id = self.recycled.pop().?;
@@ -275,9 +253,6 @@ fn makeWorld(
             const id = self.next_entity;
             self.next_entity += 1;
             try self.generations.append(self.allocator, 0);
-            // Grow stores to cover the new id range so subsequent inserts
-            // don't trip DenseSparseSet's sparse-coverage assert.
-            try self.runMemoryPressurePass();
             return .{ .id = id, .gen = 0 };
         }
 
@@ -286,79 +261,54 @@ fn makeWorld(
         pub fn destroyEntity(self: *Self, ref: EntityRef) !void {
             if (!self.isAlive(ref)) return;
             self.clearEntityComponents(ref.id);
-            // `+%=` wraps the GenerationType (u32 today) silently. 4B
-            // destroys per id slot is impractical at this scale; if a
-            // future workload approaches that volume, switch to a
-            // saturating add or promote to u64.
             self.generations.items[ref.id] +%= 1;
             try self.recycled.append(self.allocator, ref.id);
         }
 
-        // True iff `ref` still describes the entity that produced it.
-        // False once the id has been destroyed (gen mismatch) or if the
-        // ref's id is outside the world's allocated range.
         pub fn isAlive(self: *const Self, ref: EntityRef) bool {
             if (ref.id >= self.generations.items.len) return false;
             return self.generations.items[ref.id] == ref.gen;
         }
 
-        // Returns the live raw id behind `ref`, or null if stale. Use this
-        // when a system needs to pass the id to a sparse-set API after
-        // verifying the ref is still valid.
         pub fn deref(self: *const Self, ref: EntityRef) ?EntityIdType {
             return if (self.isAlive(ref)) ref.id else null;
         }
 
-        // Stale-checked component lookup. The store is any sparse-set-like
-        // container with a `get(id) ?*T` method; the gen check happens
-        // at the World boundary so the store stays purely id-keyed.
+        // Stale-checked component lookup preserving receiver constness.
         pub fn getComponent(
             self: *const Self,
             ref: EntityRef,
             store: anytype,
-        ) @TypeOf(store.get(ref.id)) {
-            if (!self.isAlive(ref)) return null;
-            return store.get(ref.id);
+        ) @TypeOf(constants.getComponent(&self.generations, ref, store)) {
+            return constants.getComponent(&self.generations, ref, store);
         }
 
-        // Add a single component to an entity.
-        //   try world.addComponent(id, &world.stores.health, value);
+        // Stale-checked component insert using World's allocator.
         pub fn addComponent(
-            _: *Self,
-            id: EntityIdType,
+            self: *Self,
+            ref: EntityRef,
             store: anytype,
-            value: anytype,
+            value: @typeInfo(@TypeOf(store)).pointer.child.Elem,
         ) !void {
-            try store.insert(id, value);
+            if (!self.isAlive(ref)) return error.StaleEntity;
+            try store.insert(self.allocator, ref.id, value);
         }
 
-        // Remove a single component from an entity.
-        //   world.removeComponent(id, &world.stores.health);
+        // Stale-checked component removal (no-op if ref is stale).
         pub fn removeComponent(
-            _: *Self,
-            id: EntityIdType,
+            self: *Self,
+            ref: EntityRef,
             store: anytype,
         ) void {
-            _ = store.remove(id);
+            if (!self.isAlive(ref)) return;
+            _ = store.remove(ref.id);
         }
 
-        // Remove the entity from every per-id store. Stores that aren't
-        // keyed by entity id (command queues, input state, etc.) declare
-        // no `remove` method and are skipped at comptime.
-        //
-        // Contract for store types in `Stores`: declare `remove(id)` to
-        // opt into per-entity cleanup; omit it to be skipped here. This
-        // is duck-typed via `@hasDecl` so future entity-keyed stores
-        // auto-walk without changes here.
-        //
-        // Even with generations, we still eagerly clear here so that
-        // sparse-set iteration doesn't walk dead components and storage
-        // doesn't grow unbounded across destroys. Generations only
-        // protect *external* references; the stores themselves stay
-        // tight via this sweep.
+        // Remove the entity from every declared entity store (`store_kind == .entity_store`).
+        // Singletons and helper stores are never swept, even if they define a `remove` method.
         pub fn clearEntityComponents(self: *Self, id: EntityIdType) void {
             inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
-                if (comptime @hasDecl(FType, "remove")) {
+                if (comptime @hasDecl(FType, "store_kind") and FType.store_kind == StoreKind.entity_store) {
                     _ = @field(self.stores, fname).remove(id);
                 }
             }
@@ -372,13 +322,10 @@ fn makeWorld(
 
 const testing = std.testing;
 
-// Component types
 const Health = i32;
 const Speed = f32;
 const Armor = bool;
 
-// A system that records how many times it was called and the last dt received.
-// All fields have defaults so it can be zero-initialized with .{}.
 const TrackingSystem = struct {
     call_count: usize = 0,
     last_dt: f32 = 0,
@@ -389,7 +336,6 @@ const TrackingSystem = struct {
     }
 };
 
-// Shared component/system/world types used across most tests.
 const TestComponentsStores = struct {
     health: SparseSet(Health),
     speed: SparseSet(Speed),
@@ -418,7 +364,7 @@ test "World - system writes to store, visible after tick" {
         }
         pub fn update(self: *@This(), dt: f32) void {
             _ = dt;
-            for (self.health.values.items) |*v| v.* *= 2;
+            for (self.health.valuesMut()) |*v| v.* *= 2;
         }
     };
     const Systems = struct { doubler: DoubleHealthSystem };
@@ -428,20 +374,16 @@ test "World - system writes to store, visible after tick" {
     world.init(testing.allocator);
     defer world.deinit();
 
-    const h1: Health = 10;
-    const h2: Health = 20;
-    try world.stores.health.insert(1, h1);
-    try world.stores.health.insert(2, h2);
+    try world.stores.health.insert(world.allocator, 1, 10);
+    try world.stores.health.insert(world.allocator, 2, 20);
 
     try world.tick(0.016);
 
-    try testing.expectEqual(@as(Health, 20), world.stores.health.getConst(1).?.*);
-    try testing.expectEqual(@as(Health, 40), world.stores.health.getConst(2).?.*);
+    try testing.expectEqual(@as(Health, 20), world.stores.health.get(1).?.*);
+    try testing.expectEqual(@as(Health, 40), world.stores.health.get(2).?.*);
 }
 
 test "World - system ordering: earlier system writes are visible to later system" {
-    // System A: adds 1 to each value. System B: multiplies by 10.
-    // A first -> (val+1)*10. B first -> val*10+1.
     const AddOneSystem = struct {
         health: *SparseSet(Health) = undefined,
         pub fn init(self: *@This(), world: anytype) void {
@@ -449,7 +391,7 @@ test "World - system ordering: earlier system writes are visible to later system
         }
         pub fn update(self: *@This(), dt: f32) void {
             _ = dt;
-            for (self.health.values.items) |*v| v.* += 1;
+            for (self.health.valuesMut()) |*v| v.* += 1;
         }
     };
     const MulTenSystem = struct {
@@ -459,12 +401,11 @@ test "World - system ordering: earlier system writes are visible to later system
         }
         pub fn update(self: *@This(), dt: f32) void {
             _ = dt;
-            for (self.health.values.items) |*v| v.* *= 10;
+            for (self.health.valuesMut()) |*v| v.* *= 10;
         }
     };
 
     const Stores = struct { health: SparseSet(Health) };
-    // Declaration order: add_one runs before mul_ten.
     const Systems = struct { add_one: AddOneSystem, mul_ten: MulTenSystem };
     const W = World(Stores, Systems);
 
@@ -472,12 +413,10 @@ test "World - system ordering: earlier system writes are visible to later system
     world.init(testing.allocator);
     defer world.deinit();
 
-    const h5: Health = 5;
-    try world.stores.health.insert(1, h5);
+    try world.stores.health.insert(world.allocator, 1, 5);
+    try world.tick(0);
 
-    try world.tick(0); // add_one: 5->6, then mul_ten: 6->60
-
-    try testing.expectEqual(@as(Health, 60), world.stores.health.getConst(1).?.*);
+    try testing.expectEqual(@as(Health, 60), world.stores.health.get(1).?.*);
 }
 
 test "World - createEntity returns sequential IDs at generation 0" {
@@ -540,7 +479,7 @@ test "World - destroyEntity is idempotent on stale ref" {
 
     const e = try world.createEntity();
     try world.destroyEntity(e);
-    try world.destroyEntity(e); // no panic, no double-recycle
+    try world.destroyEntity(e);
 }
 
 test "World - destroyEntity clears components atomically" {
@@ -549,25 +488,88 @@ test "World - destroyEntity clears components atomically" {
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.health.insert(e.id, 100);
-    try world.stores.speed.insert(e.id, 2.5);
+    try world.addComponent(e, &world.stores.health, 100);
+    try world.addComponent(e, &world.stores.speed, 2.5);
 
     try world.destroyEntity(e);
-    try testing.expect(!world.stores.health.has(e.id));
-    try testing.expect(!world.stores.speed.has(e.id));
+    try testing.expect(!world.stores.health.contains(e.id));
+    try testing.expect(!world.stores.speed.contains(e.id));
 }
 
-test "World - getComponent returns the live value, null for stale ref" {
+test "World - addComponent and removeComponent enforce EntityRef liveness" {
+    var world: TestWorld = undefined;
+    world.init(testing.allocator);
+    defer world.deinit();
+
+    const e0 = try world.createEntity();
+    try world.addComponent(e0, &world.stores.health, 50);
+    try testing.expectEqual(@as(Health, 50), world.getComponent(e0, &world.stores.health).?.*);
+
+    try world.destroyEntity(e0);
+
+    // Stale ref rejected on addComponent
+    try testing.expectError(error.StaleEntity, world.addComponent(e0, &world.stores.health, 75));
+    try testing.expect(!world.stores.health.contains(e0.id));
+
+    // Recycle slot into e1, add component to e1, then attempt stale removeComponent with e0
+    const e1 = try world.createEntity();
+    try testing.expectEqual(e0.id, e1.id);
+    try world.addComponent(e1, &world.stores.health, 80);
+
+    world.removeComponent(e0, &world.stores.health); // stale ref -> must NOT remove e1's component
+    try testing.expectEqual(@as(Health, 80), world.getComponent(e1, &world.stores.health).?.*);
+
+    // Live removeComponent removes e1's component
+    world.removeComponent(e1, &world.stores.health);
+    try testing.expect(world.getComponent(e1, &world.stores.health) == null);
+}
+
+test "World - Singleton with remove(u32) method is NOT invoked on destroyEntity" {
+    const Wallet = struct {
+        gold: u32 = 100,
+        remove_calls: usize = 0,
+
+        pub fn remove(self: *@This(), coins: u32) void {
+            self.remove_calls += 1;
+            self.gold -|= coins;
+        }
+    };
+
+    const Stores = struct {
+        health: SparseSet(Health),
+        wallet: Singleton(Wallet),
+    };
+    const W = World(Stores, Empty);
+    var world: W = undefined;
+    world.init(testing.allocator);
+    defer world.deinit();
+
+    const e0 = try world.createEntity();
+    const e1 = try world.createEntity();
+    try world.addComponent(e1, &world.stores.health, 10);
+
+    try world.destroyEntity(e0);
+    try world.destroyEntity(e1);
+
+    try testing.expect(!world.stores.health.contains(e1.id));
+    try testing.expectEqual(@as(usize, 0), world.stores.wallet.get().remove_calls);
+    try testing.expectEqual(@as(u32, 100), world.stores.wallet.get().gold);
+}
+
+test "World - getComponent returns live value, null for stale ref, preserves constness" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.health.insert(e.id, 42);
+    try world.addComponent(e, &world.stores.health, 42);
 
-    const live = world.getComponent(e, &world.stores.health);
-    try testing.expect(live != null);
-    try testing.expectEqual(@as(Health, 42), live.?.*);
+    const live = world.getComponent(e, &world.stores.health).?;
+    try testing.expectEqual(@as(Health, 42), live.*);
+    live.* = 64;
+
+    const const_store: *const SparseSet(Health) = &world.stores.health;
+    try testing.expectEqual(@as(Health, 64), world.getComponent(e, const_store).?.*);
 
     try world.destroyEntity(e);
     try testing.expect(world.getComponent(e, &world.stores.health) == null);
@@ -579,40 +581,38 @@ test "World - recycled id with new generation does not see prior components" {
     defer world.deinit();
 
     const e0 = try world.createEntity();
-    try world.stores.health.insert(e0.id, 100);
+    try world.addComponent(e0, &world.stores.health, 100);
     try world.destroyEntity(e0);
 
     const e1 = try world.createEntity();
     try testing.expectEqual(e0.id, e1.id);
     try testing.expect(e1.gen != e0.gen);
 
-    // Old ref must not see anything via the gen-checked path.
     try testing.expect(world.getComponent(e0, &world.stores.health) == null);
-    // New ref must see no leftover components.
     try testing.expect(world.getComponent(e1, &world.stores.health) == null);
 }
 
-test "World - clearEntityComponents removes from all stores (raw id path)" {
+test "World - clearEntityComponents removes from all entity stores (raw id path)" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.health.insert(e.id, 100);
-    try world.stores.speed.insert(e.id, 2.5);
+    try world.addComponent(e, &world.stores.health, 100);
+    try world.addComponent(e, &world.stores.speed, 2.5);
 
     world.clearEntityComponents(e.id);
 
-    try testing.expect(!world.stores.health.has(e.id));
-    try testing.expect(!world.stores.speed.has(e.id));
+    try testing.expect(!world.stores.health.contains(e.id));
+    try testing.expect(!world.stores.speed.contains(e.id));
 }
 
 test "query: one-component yields every entity with that component" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
-    try world.stores.health.insert(1, 100);
-    try world.stores.health.insert(2, 200);
+    try world.stores.health.insert(world.allocator, 1, 100);
+    try world.stores.health.insert(world.allocator, 2, 200);
 
     var q = query_mod.query(&world.stores, &.{Health});
     var seen: usize = 0;
@@ -620,7 +620,7 @@ test "query: one-component yields every entity with that component" {
     while (q.next()) |r| {
         seen += 1;
         try testing.expect(r.entity == 1 or r.entity == 2);
-        sum += r.c0.*; // exercises the *Health pointer write path
+        sum += r.c0.*;
     }
     try testing.expectEqual(@as(usize, 2), seen);
     try testing.expectEqual(@as(Health, 300), sum);
@@ -630,9 +630,9 @@ test "query: two-component yields only the intersection, with both pointers" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
-    try world.stores.health.insert(1, 10);
-    try world.stores.speed.insert(1, 1.5);
-    try world.stores.health.insert(2, 20); // entity 2 has no speed
+    try world.stores.health.insert(world.allocator, 1, 10);
+    try world.stores.speed.insert(world.allocator, 1, 1.5);
+    try world.stores.health.insert(world.allocator, 2, 20);
 
     var q = query_mod.query(&world.stores, &.{ Health, Speed });
     const r = q.next() orelse return error.TestUnexpectedNull;
@@ -642,13 +642,35 @@ test "query: two-component yields only the intersection, with both pointers" {
     try testing.expect(q.next() == null);
 }
 
-test "queryExclude: one include one exclude yields entities with include only if they lack exclude" {
+test "query: detects structural mutation in runtime-safe builds" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
-    try world.stores.health.insert(1, 100);
-    try world.stores.speed.insert(1, 1.5); // excluded
-    try world.stores.health.insert(2, 200); // included
+    try world.stores.health.insert(world.allocator, 1, 10);
+
+    var q = query_mod.query(&world.stores, &.{Health});
+    try testing.expect(!q.hasStructuralMutation());
+
+    // Value-only update does not trip mutation detection
+    try world.stores.health.insert(world.allocator, 1, 20);
+    try testing.expect(!q.hasStructuralMutation());
+
+    // Structural insert trips mutation detection in safe builds
+    try world.stores.health.insert(world.allocator, 2, 30);
+    if (builtin.mode.runtimeSafety()) {
+        try testing.expect(q.hasStructuralMutation());
+    } else {
+        try testing.expect(!q.hasStructuralMutation());
+    }
+}
+
+test "queryExclude: one include one exclude yields entities lacking exclude" {
+    var world: TestWorld = undefined;
+    world.init(testing.allocator);
+    defer world.deinit();
+    try world.stores.health.insert(world.allocator, 1, 100);
+    try world.stores.speed.insert(world.allocator, 1, 1.5);
+    try world.stores.health.insert(world.allocator, 2, 200);
 
     var q = query_mod.queryExclude(&world.stores, &.{Health}, &.{Speed});
     const r = q.next() orelse return error.TestUnexpectedNull;
@@ -657,16 +679,33 @@ test "queryExclude: one include one exclude yields entities with include only if
     try testing.expect(q.next() == null);
 }
 
+test "queryExclude: detects structural mutation on excluded store in runtime-safe builds" {
+    var world: TestWorld = undefined;
+    world.init(testing.allocator);
+    defer world.deinit();
+    try world.stores.health.insert(world.allocator, 1, 100);
+
+    var q = query_mod.queryExclude(&world.stores, &.{Health}, &.{Speed});
+    try testing.expect(!q.hasStructuralMutation());
+
+    try world.stores.speed.insert(world.allocator, 1, 5.0);
+    if (builtin.mode.runtimeSafety()) {
+        try testing.expect(q.hasStructuralMutation());
+    } else {
+        try testing.expect(!q.hasStructuralMutation());
+    }
+}
+
 test "queryExclude: one include two excludes requires entity lacks both" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
-    try world.stores.health.insert(1, 10);
-    try world.stores.speed.insert(1, 1.5);
-    try world.stores.armor.insert(1, true);
-    try world.stores.health.insert(2, 20);
-    try world.stores.speed.insert(2, 2.5); // has speed exclude
-    try world.stores.health.insert(3, 30); // lacks speed+armor
+    try world.stores.health.insert(world.allocator, 1, 10);
+    try world.stores.speed.insert(world.allocator, 1, 1.5);
+    try world.stores.armor.insert(world.allocator, 1, true);
+    try world.stores.health.insert(world.allocator, 2, 20);
+    try world.stores.speed.insert(world.allocator, 2, 2.5);
+    try world.stores.health.insert(world.allocator, 3, 30);
 
     var q = query_mod.queryExclude(&world.stores, &.{Health}, &.{ Speed, Armor });
     const r = q.next() orelse return error.TestUnexpectedNull;
@@ -679,8 +718,8 @@ test "queryExclude: empty exclude list yields identical result to query" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
-    try world.stores.health.insert(1, 42);
-    try world.stores.health.insert(2, 99);
+    try world.stores.health.insert(world.allocator, 1, 42);
+    try world.stores.health.insert(world.allocator, 2, 99);
 
     var qe = query_mod.queryExclude(&world.stores, &.{Health}, &.{});
     var seen: usize = 0;
@@ -702,10 +741,10 @@ test "queryExclude: all included entities filtered by exclude yields empty resul
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
-    try world.stores.health.insert(1, 100);
-    try world.stores.speed.insert(1, 1.5);
-    try world.stores.health.insert(2, 200);
-    try world.stores.speed.insert(2, 2.5);
+    try world.stores.health.insert(world.allocator, 1, 100);
+    try world.stores.speed.insert(world.allocator, 1, 1.5);
+    try world.stores.health.insert(world.allocator, 2, 200);
+    try world.stores.speed.insert(world.allocator, 2, 2.5);
 
     var q = query_mod.queryExclude(&world.stores, &.{Health}, &.{Speed});
     try testing.expect(q.next() == null);
@@ -724,14 +763,14 @@ test "query: components in non-declaration order map correctly" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
-    try world.stores.health.insert(1, 42);
-    try world.stores.speed.insert(1, 2.5);
+    try world.stores.health.insert(world.allocator, 1, 42);
+    try world.stores.speed.insert(world.allocator, 1, 2.5);
 
-    var q = query_mod.query(&world.stores, &.{ Speed, Health }); // reversed vs Stores declaration
+    var q = query_mod.query(&world.stores, &.{ Speed, Health });
     const r = q.next() orelse return error.TestUnexpectedNull;
     try testing.expectEqual(@as(EntityIdType, 1), r.entity);
-    try testing.expectEqual(@as(f32, 2.5), r.c0.*); // c0 is Speed
-    try testing.expectEqual(@as(Health, 42), r.c1.*); // c1 is Health
+    try testing.expectEqual(@as(f32, 2.5), r.c0.*);
+    try testing.expectEqual(@as(Health, 42), r.c1.*);
     try testing.expect(q.next() == null);
 }
 
@@ -739,11 +778,11 @@ test "query: smallest-set chosen as driver" {
     var world: TestWorld = undefined;
     world.init(testing.allocator);
     defer world.deinit();
-    try world.stores.health.insert(1, 1);
-    try world.stores.health.insert(2, 2);
-    try world.stores.health.insert(3, 3);
-    try world.stores.health.insert(4, 4);
-    try world.stores.speed.insert(3, 9.0); // only entity 3 has both
+    try world.stores.health.insert(world.allocator, 1, 1);
+    try world.stores.health.insert(world.allocator, 2, 2);
+    try world.stores.health.insert(world.allocator, 3, 3);
+    try world.stores.health.insert(world.allocator, 4, 4);
+    try world.stores.speed.insert(world.allocator, 3, 9.0);
 
     var q = query_mod.query(&world.stores, &.{ Health, Speed });
     const r = q.next() orelse return error.TestUnexpectedNull;
@@ -765,7 +804,7 @@ const Vel = struct { dx: f32, dy: f32 };
 const GroupStores = struct {
     pos: SparseSet(Pos),
     vel: SparseSet(Vel),
-    orphan: SparseSet(i32), // ungrouped store
+    orphan: SparseSet(i32),
 };
 
 const MoverGroups = struct {
@@ -785,8 +824,8 @@ fn assertPrefixAligned(world: *GroupWorld, expect_size: usize) !void {
     try testing.expectEqual(expect_size, g.pos.len);
     try testing.expectEqual(expect_size, g.vel.len);
     for (0..expect_size) |i| {
-        try testing.expectEqual(g.entities[i], world.stores.pos.entity_ids.items[i]);
-        try testing.expectEqual(g.entities[i], world.stores.vel.entity_ids.items[i]);
+        try testing.expectEqual(g.entities[i], world.stores.pos.entities()[i]);
+        try testing.expectEqual(g.entities[i], world.stores.vel.entities()[i]);
     }
 }
 
@@ -798,17 +837,16 @@ test "group: empty Groups world leaves hooks null and dense insert order unchang
     try testing.expect(world.stores.pos.group_hook == null);
     try testing.expect(world.stores.vel.group_hook == null);
 
-    try world.stores.pos.insert(1, .{ .x = 1, .y = 0 });
-    try world.stores.pos.insert(2, .{ .x = 2, .y = 0 });
-    try world.stores.pos.insert(3, .{ .x = 3, .y = 0 });
-    try testing.expectEqual(@as(EntityIdType, 1), world.stores.pos.entity_ids.items[0]);
-    try testing.expectEqual(@as(EntityIdType, 2), world.stores.pos.entity_ids.items[1]);
-    try testing.expectEqual(@as(EntityIdType, 3), world.stores.pos.entity_ids.items[2]);
+    try world.stores.pos.insert(world.allocator, 1, .{ .x = 1, .y = 0 });
+    try world.stores.pos.insert(world.allocator, 2, .{ .x = 2, .y = 0 });
+    try world.stores.pos.insert(world.allocator, 3, .{ .x = 3, .y = 0 });
+    try testing.expectEqual(@as(EntityIdType, 1), world.stores.pos.entities()[0]);
+    try testing.expectEqual(@as(EntityIdType, 2), world.stores.pos.entities()[1]);
+    try testing.expectEqual(@as(EntityIdType, 3), world.stores.pos.entities()[2]);
 
     _ = world.stores.pos.remove(1);
-    // swap-remove: last moves into slot 0
-    try testing.expectEqual(@as(EntityIdType, 3), world.stores.pos.entity_ids.items[0]);
-    try testing.expectEqual(@as(EntityIdType, 2), world.stores.pos.entity_ids.items[1]);
+    try testing.expectEqual(@as(EntityIdType, 3), world.stores.pos.entities()[0]);
+    try testing.expectEqual(@as(EntityIdType, 2), world.stores.pos.entities()[1]);
 }
 
 test "group: insert A then B packs; insert only A stays size 0" {
@@ -821,10 +859,10 @@ test "group: insert A then B packs; insert only A stays size 0" {
     try testing.expect(world.stores.orphan.group_hook == null);
 
     const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 1, .y = 2 });
+    try world.addComponent(e, &world.stores.pos, .{ .x = 1, .y = 2 });
     try assertPrefixAligned(&world, 0);
 
-    try world.stores.vel.insert(e.id, .{ .dx = 3, .dy = 4 });
+    try world.addComponent(e, &world.stores.vel, .{ .dx = 3, .dy = 4 });
     try assertPrefixAligned(&world, 1);
     try testing.expectEqual(e.id, world.groupView(.movers).groupSlice().entities[0]);
 }
@@ -835,12 +873,12 @@ test "group: insert B then A packs the same" {
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.vel.insert(e.id, .{ .dx = 1, .dy = 0 });
+    try world.addComponent(e, &world.stores.vel, .{ .dx = 1, .dy = 0 });
     try assertPrefixAligned(&world, 0);
-    try world.stores.pos.insert(e.id, .{ .x = 5, .y = 6 });
+    try world.addComponent(e, &world.stores.pos, .{ .x = 5, .y = 6 });
     try assertPrefixAligned(&world, 1);
-    try testing.expectEqual(e.id, world.stores.pos.entity_ids.items[0]);
-    try testing.expectEqual(e.id, world.stores.vel.entity_ids.items[0]);
+    try testing.expectEqual(e.id, world.stores.pos.entities()[0]);
+    try testing.expectEqual(e.id, world.stores.vel.entities()[0]);
 }
 
 test "group: value update on member does not change size or order" {
@@ -850,19 +888,19 @@ test "group: value update on member does not change size or order" {
 
     const e0 = try world.createEntity();
     const e1 = try world.createEntity();
-    try world.stores.pos.insert(e0.id, .{ .x = 0, .y = 0 });
-    try world.stores.vel.insert(e0.id, .{ .dx = 0, .dy = 0 });
-    try world.stores.pos.insert(e1.id, .{ .x = 1, .y = 1 });
-    try world.stores.vel.insert(e1.id, .{ .dx = 1, .dy = 1 });
+    try world.addComponent(e0, &world.stores.pos, .{ .x = 0, .y = 0 });
+    try world.addComponent(e0, &world.stores.vel, .{ .dx = 0, .dy = 0 });
+    try world.addComponent(e1, &world.stores.pos, .{ .x = 1, .y = 1 });
+    try world.addComponent(e1, &world.stores.vel, .{ .dx = 1, .dy = 1 });
     try assertPrefixAligned(&world, 2);
 
-    const before0 = world.stores.pos.entity_ids.items[0];
-    const before1 = world.stores.pos.entity_ids.items[1];
-    try world.stores.pos.insert(e0.id, .{ .x = 99, .y = 99 });
+    const before0 = world.stores.pos.entities()[0];
+    const before1 = world.stores.pos.entities()[1];
+    try world.addComponent(e0, &world.stores.pos, .{ .x = 99, .y = 99 });
     try assertPrefixAligned(&world, 2);
-    try testing.expectEqual(before0, world.stores.pos.entity_ids.items[0]);
-    try testing.expectEqual(before1, world.stores.pos.entity_ids.items[1]);
-    try testing.expectEqual(@as(f32, 99), world.stores.pos.getConst(e0.id).?.x);
+    try testing.expectEqual(before0, world.stores.pos.entities()[0]);
+    try testing.expectEqual(before1, world.stores.pos.entities()[1]);
+    try testing.expectEqual(@as(f32, 99), world.stores.pos.get(e0.id).?.x);
 }
 
 test "group: remove one owned component unpacks; sibling remains outside prefix" {
@@ -871,16 +909,15 @@ test "group: remove one owned component unpacks; sibling remains outside prefix"
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 1, .y = 0 });
-    try world.stores.vel.insert(e.id, .{ .dx = 2, .dy = 0 });
+    try world.addComponent(e, &world.stores.pos, .{ .x = 1, .y = 0 });
+    try world.addComponent(e, &world.stores.vel, .{ .dx = 2, .dy = 0 });
     try assertPrefixAligned(&world, 1);
 
-    _ = world.stores.pos.remove(e.id);
+    world.removeComponent(e, &world.stores.pos);
     try assertPrefixAligned(&world, 0);
-    try testing.expect(!world.stores.pos.has(e.id));
-    try testing.expect(world.stores.vel.has(e.id));
-    // vel still holds entity outside the (empty) prefix
-    try testing.expectEqual(@as(usize, 1), world.stores.vel.getCount());
+    try testing.expect(!world.stores.pos.contains(e.id));
+    try testing.expect(world.stores.vel.contains(e.id));
+    try testing.expectEqual(@as(usize, 1), world.stores.vel.count());
 }
 
 test "group: two complete members aligned; third incomplete stays outside" {
@@ -892,15 +929,14 @@ test "group: two complete members aligned; third incomplete stays outside" {
     const e1 = try world.createEntity();
     const e2 = try world.createEntity();
 
-    try world.stores.pos.insert(e0.id, .{ .x = 0, .y = 0 });
-    try world.stores.vel.insert(e0.id, .{ .dx = 0, .dy = 0 });
-    try world.stores.pos.insert(e1.id, .{ .x = 1, .y = 1 });
-    try world.stores.vel.insert(e1.id, .{ .dx = 1, .dy = 1 });
-    try world.stores.pos.insert(e2.id, .{ .x = 2, .y = 2 }); // incomplete
+    try world.addComponent(e0, &world.stores.pos, .{ .x = 0, .y = 0 });
+    try world.addComponent(e0, &world.stores.vel, .{ .dx = 0, .dy = 0 });
+    try world.addComponent(e1, &world.stores.pos, .{ .x = 1, .y = 1 });
+    try world.addComponent(e1, &world.stores.vel, .{ .dx = 1, .dy = 1 });
+    try world.addComponent(e2, &world.stores.pos, .{ .x = 2, .y = 2 });
     try assertPrefixAligned(&world, 2);
-    try testing.expectEqual(@as(usize, 3), world.stores.pos.getCount());
-    try testing.expectEqual(@as(usize, 2), world.stores.vel.getCount());
-    // e2 not in prefix
+    try testing.expectEqual(@as(usize, 3), world.stores.pos.count());
+    try testing.expectEqual(@as(usize, 2), world.stores.vel.count());
     const ents = world.groupView(.movers).groupSlice().entities;
     try testing.expect(ents[0] != e2.id and ents[1] != e2.id);
 }
@@ -913,24 +949,22 @@ test "group: unpack member at index 0 when size>1 moves partner on all stores" {
     const e0 = try world.createEntity();
     const e1 = try world.createEntity();
     const e2 = try world.createEntity();
-    try world.stores.pos.insert(e0.id, .{ .x = 0, .y = 0 });
-    try world.stores.vel.insert(e0.id, .{ .dx = 0, .dy = 0 });
-    try world.stores.pos.insert(e1.id, .{ .x = 1, .y = 1 });
-    try world.stores.vel.insert(e1.id, .{ .dx = 1, .dy = 1 });
-    try world.stores.pos.insert(e2.id, .{ .x = 2, .y = 2 });
-    try world.stores.vel.insert(e2.id, .{ .dx = 2, .dy = 2 });
+    try world.addComponent(e0, &world.stores.pos, .{ .x = 0, .y = 0 });
+    try world.addComponent(e0, &world.stores.vel, .{ .dx = 0, .dy = 0 });
+    try world.addComponent(e1, &world.stores.pos, .{ .x = 1, .y = 1 });
+    try world.addComponent(e1, &world.stores.vel, .{ .dx = 1, .dy = 1 });
+    try world.addComponent(e2, &world.stores.pos, .{ .x = 2, .y = 2 });
+    try world.addComponent(e2, &world.stores.vel, .{ .dx = 2, .dy = 2 });
     try assertPrefixAligned(&world, 3);
 
-    // Remove e0 (likely at index 0 if packed in insert order).
-    // After unpack, size=2 and remaining members stay aligned.
-    _ = world.stores.pos.remove(e0.id);
+    world.removeComponent(e0, &world.stores.pos);
     try assertPrefixAligned(&world, 2);
-    try testing.expect(!world.stores.pos.has(e0.id));
-    try testing.expect(world.stores.vel.has(e0.id)); // sibling outside prefix
-    try testing.expect(world.stores.pos.has(e1.id));
-    try testing.expect(world.stores.pos.has(e2.id));
-    try testing.expect(world.stores.vel.has(e1.id));
-    try testing.expect(world.stores.vel.has(e2.id));
+    try testing.expect(!world.stores.pos.contains(e0.id));
+    try testing.expect(world.stores.vel.contains(e0.id));
+    try testing.expect(world.stores.pos.contains(e1.id));
+    try testing.expect(world.stores.pos.contains(e2.id));
+    try testing.expect(world.stores.vel.contains(e1.id));
+    try testing.expect(world.stores.vel.contains(e2.id));
 
     const ents = world.groupView(.movers).groupSlice().entities;
     try testing.expectEqual(@as(usize, 2), ents.len);
@@ -946,16 +980,16 @@ test "group: destroyEntity mid-membership fixes size; no ghost ids in prefix" {
 
     const e0 = try world.createEntity();
     const e1 = try world.createEntity();
-    try world.stores.pos.insert(e0.id, .{ .x = 0, .y = 0 });
-    try world.stores.vel.insert(e0.id, .{ .dx = 0, .dy = 0 });
-    try world.stores.pos.insert(e1.id, .{ .x = 1, .y = 1 });
-    try world.stores.vel.insert(e1.id, .{ .dx = 1, .dy = 1 });
+    try world.addComponent(e0, &world.stores.pos, .{ .x = 0, .y = 0 });
+    try world.addComponent(e0, &world.stores.vel, .{ .dx = 0, .dy = 0 });
+    try world.addComponent(e1, &world.stores.pos, .{ .x = 1, .y = 1 });
+    try world.addComponent(e1, &world.stores.vel, .{ .dx = 1, .dy = 1 });
     try assertPrefixAligned(&world, 2);
 
     try world.destroyEntity(e0);
     try assertPrefixAligned(&world, 1);
-    try testing.expect(!world.stores.pos.has(e0.id));
-    try testing.expect(!world.stores.vel.has(e0.id));
+    try testing.expect(!world.stores.pos.contains(e0.id));
+    try testing.expect(!world.stores.vel.contains(e0.id));
     try testing.expectEqual(e1.id, world.groupView(.movers).groupSlice().entities[0]);
 }
 
@@ -981,11 +1015,11 @@ test "group: system-shaped bind iterates and mutates via groupSlice" {
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 0, .y = 0 });
-    try world.stores.vel.insert(e.id, .{ .dx = 10, .dy = 20 });
+    try world.addComponent(e, &world.stores.pos, .{ .x = 0, .y = 0 });
+    try world.addComponent(e, &world.stores.vel, .{ .dx = 10, .dy = 20 });
     try world.tick(0.5);
-    try testing.expectEqual(@as(f32, 5), world.stores.pos.getConst(e.id).?.x);
-    try testing.expectEqual(@as(f32, 10), world.stores.pos.getConst(e.id).?.y);
+    try testing.expectEqual(@as(f32, 5), world.stores.pos.get(e.id).?.x);
+    try testing.expectEqual(@as(f32, 10), world.stores.pos.get(e.id).?.y);
 }
 
 test "group: re-derive slices after dense reallocation" {
@@ -993,13 +1027,12 @@ test "group: re-derive slices after dense reallocation" {
     world.init(testing.allocator);
     defer world.deinit();
 
-    // Force multiple capacity growths by inserting many complete members.
     var ids: [64]EntityIdType = undefined;
     for (0..64) |i| {
         const e = try world.createEntity();
         ids[i] = e.id;
-        try world.stores.pos.insert(e.id, .{ .x = @floatFromInt(i), .y = 0 });
-        try world.stores.vel.insert(e.id, .{ .dx = 1, .dy = 0 });
+        try world.addComponent(e, &world.stores.pos, .{ .x = @floatFromInt(i), .y = 0 });
+        try world.addComponent(e, &world.stores.vel, .{ .dx = 1, .dy = 0 });
     }
     try assertPrefixAligned(&world, 64);
 
@@ -1028,23 +1061,22 @@ test "group: pack thrash keeps size and prefix entity ids aligned" {
     var entities: [16]EntityRef = undefined;
     for (0..16) |i| {
         entities[i] = try world.createEntity();
-        try world.stores.pos.insert(entities[i].id, .{ .x = @floatFromInt(i), .y = 0 });
-        try world.stores.vel.insert(entities[i].id, .{ .dx = 1, .dy = 0 });
+        try world.addComponent(entities[i], &world.stores.pos, .{ .x = @floatFromInt(i), .y = 0 });
+        try world.addComponent(entities[i], &world.stores.vel, .{ .dx = 1, .dy = 0 });
     }
     try assertPrefixAligned(&world, 16);
 
-    // Repeatedly remove and re-add the last component of half the members.
     var round: usize = 0;
     while (round < 8) : (round += 1) {
         for (0..16) |i| {
             if (i % 2 == 0) {
-                _ = world.stores.vel.remove(entities[i].id);
+                world.removeComponent(entities[i], &world.stores.vel);
             }
         }
         try assertPrefixAligned(&world, 8);
         for (0..16) |i| {
             if (i % 2 == 0) {
-                try world.stores.vel.insert(entities[i].id, .{ .dx = 2, .dy = 0 });
+                try world.addComponent(entities[i], &world.stores.vel, .{ .dx = 2, .dy = 0 });
             }
         }
         try assertPrefixAligned(&world, 16);
@@ -1057,33 +1089,19 @@ test "group: clearGroup resets size and clears owned stores" {
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 1, .y = 0 });
-    try world.stores.vel.insert(e.id, .{ .dx = 1, .dy = 0 });
-    try world.stores.orphan.insert(e.id, 42);
+    try world.addComponent(e, &world.stores.pos, .{ .x = 1, .y = 0 });
+    try world.addComponent(e, &world.stores.vel, .{ .dx = 1, .dy = 0 });
+    try world.addComponent(e, &world.stores.orphan, 42);
     try assertPrefixAligned(&world, 1);
 
     world.clearGroup(.movers);
     try assertPrefixAligned(&world, 0);
-    try testing.expectEqual(@as(usize, 0), world.stores.pos.getCount());
-    try testing.expectEqual(@as(usize, 0), world.stores.vel.getCount());
-    // Ungrouped store untouched
-    try testing.expect(world.stores.orphan.has(e.id));
-}
-
-test "group: hooked store has non-null hook so lone clear would panic" {
-    var world: GroupWorld = undefined;
-    world.init(testing.allocator);
-    defer world.deinit();
-
-    try testing.expect(world.stores.pos.group_hook != null);
-    try testing.expect(world.stores.vel.group_hook != null);
-    // Policy: SparseSet.clear panics when group_hook != null (R5).
-    // clearGroup is the supported bulk path.
+    try testing.expectEqual(@as(usize, 0), world.stores.pos.count());
+    try testing.expectEqual(@as(usize, 0), world.stores.vel.count());
+    try testing.expect(world.stores.orphan.contains(e.id));
 }
 
 test "group: OOM on second component insert leaves size 0" {
-    // Allocator that always fails alloc — second store insert OOMs after pos is
-    // present; group must not partially pack.
     const FailAlloc = struct {
         fn alloc(_: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
             return null;
@@ -1111,67 +1129,48 @@ test "group: OOM on second component insert leaves size 0" {
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 1, .y = 0 });
+    try world.addComponent(e, &world.stores.pos, .{ .x = 1, .y = 0 });
     try assertPrefixAligned(&world, 0);
 
-    // createEntity's pressure pass pre-grows vel capacity; drop it so the next
-    // insert must allocate and can OOM. Re-init with the failing allocator.
-    world.stores.vel.deinit();
-    world.stores.vel = SparseSet(Vel).init(FailAlloc.allocator());
-    // Re-wire hook (deinit/re-init cleared group_hook).
-    world.groups.wireHooks();
-
-    const insert_result = world.stores.vel.insert(e.id, .{ .dx = 1, .dy = 0 });
+    const insert_result = world.stores.vel.insert(FailAlloc.allocator(), e.id, .{ .dx = 1, .dy = 0 });
     try testing.expectError(error.OutOfMemory, insert_result);
     try assertPrefixAligned(&world, 0);
-    try testing.expect(world.stores.pos.has(e.id));
-    try testing.expect(!world.stores.vel.has(e.id));
-
-    // Restore a clean testing-allocator store for world.deinit.
-    world.stores.vel.deinit();
-    world.stores.vel = SparseSet(Vel).init(testing.allocator);
-    world.groups.wireHooks();
+    try testing.expect(world.stores.pos.contains(e.id));
+    try testing.expect(!world.stores.vel.contains(e.id));
 }
 
 test "group: World two-arg form is empty Groups (existing call sites)" {
-    // World(S, Sy) is the empty-Groups alias — compiles and installs no hooks.
     var world: World(GroupStores, EmptySystems) = undefined;
     world.init(testing.allocator);
     defer world.deinit();
     try testing.expect(world.stores.pos.group_hook == null);
     try testing.expect(world.stores.vel.group_hook == null);
-    try world.stores.pos.insert(1, .{ .x = 1, .y = 0 });
-    try testing.expectEqual(@as(usize, 1), world.stores.pos.getCount());
+    try world.stores.pos.insert(world.allocator, 1, .{ .x = 1, .y = 0 });
+    try testing.expectEqual(@as(usize, 1), world.stores.pos.count());
 }
 
-test "World.advanceRingBuffers rotates ring and double-buffered stores" {
-    const Ring = @import("store/ring_buffered_sparse_set.zig").RingBufferedSparseSet;
-    const Dbl = @import("store/double_buffer_sparse_set.zig").DoubleBufferedSparseSet;
+test "World.advanceRingBuffers calls advance on stores that declare it" {
+    const MockBuffered = struct {
+        advances: usize = 0,
+        pub fn advance(self: *@This()) void {
+            self.advances += 1;
+        }
+    };
     const Stores = struct {
-        ring: Ring(i32, 2),
-        dbl: Dbl(i32),
+        buffered: MockBuffered,
         plain: SparseSet(i32),
     };
-    const W = World(Stores, struct {});
+    const W = World(Stores, Empty);
     var world: W = undefined;
     world.init(testing.allocator);
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.ring.insert(e.id, 1);
-    try world.stores.dbl.insert(e.id, 7);
-    try world.stores.plain.insert(e.id, 9);
-
-    const ring_idx0 = world.stores.ring.write_idx;
-    const dbl_idx0 = world.stores.dbl.back_idx;
+    try world.addComponent(e, &world.stores.plain, 9);
 
     world.advanceRingBuffers();
-
-    try testing.expectEqual((ring_idx0 + 1) % 2, world.stores.ring.write_idx);
-    try testing.expectEqual(dbl_idx0 ^ 1, world.stores.dbl.back_idx);
-    try testing.expectEqual(@as(i32, 1), world.stores.ring.getConst(e.id).?.*);
-    try testing.expectEqual(@as(i32, 7), world.stores.dbl.backBuffer().getConst(e.id).?.*);
-    try testing.expectEqual(@as(i32, 9), world.stores.plain.getConst(e.id).?.*);
+    try testing.expectEqual(@as(usize, 1), world.stores.buffered.advances);
+    try testing.expectEqual(@as(i32, 9), world.stores.plain.get(e.id).?.*);
 }
 
 test "render: Empty render systems leave tick as the only walk" {
@@ -1196,7 +1195,7 @@ test "render: declaration order, init, and post-tick store values" {
         }
 
         pub fn update(self: *@This(), _: f32) void {
-            self.store.get(self.id).?.* += 1;
+            self.store.getMut(self.id).?.* += 1;
         }
     };
 
@@ -1208,7 +1207,7 @@ test "render: declaration order, init, and post-tick store values" {
     const First = struct {
         bound: bool = false,
         seen: i32 = 0,
-        store: *SparseSet(i32) = undefined,
+        store: *const SparseSet(i32) = undefined,
         id: EntityIdType = 0,
 
         pub fn init(self: *@This(), world: anytype) void {
@@ -1250,7 +1249,7 @@ test "render: declaration order, init, and post-tick store values" {
     try testing.expect(world.render_systems.first.bound);
 
     const e = try world.createEntity();
-    try world.stores.health.insert(e.id, 10);
+    try world.addComponent(e, &world.stores.health, 10);
     world.systems.bump.id = e.id;
     world.render_systems.first.id = e.id;
 
@@ -1290,42 +1289,9 @@ test "render: group view binds on a render system" {
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 1, .y = 2 });
-    try world.stores.vel.insert(e.id, .{ .dx = 3, .dy = 4 });
+    try world.addComponent(e, &world.stores.pos, .{ .x = 1, .y = 2 });
+    try world.addComponent(e, &world.stores.vel, .{ .dx = 3, .dy = 4 });
 
     world.render(.{}, 1);
     try testing.expectEqual(@as(usize, 1), world.render_systems.draw.size);
-}
-
-test "render: alpha blends previousSlice toward currentSlice" {
-    const Ring = @import("store/ring_buffered_sparse_set.zig").RingBufferedSparseSet;
-    const Stores = struct { pos: Ring(Pos, 2) };
-    const Pass = struct {
-        pos: *Ring(Pos, 2) = undefined,
-        shown: f32 = 0,
-
-        pub fn init(self: *@This(), world: anytype) void {
-            self.pos = &world.stores.pos;
-        }
-
-        pub fn render(self: *@This(), frame: anytype, alpha: f32) void {
-            _ = frame;
-            const prev = self.pos.previousSlice()[0].x;
-            const curr = self.pos.currentSlice()[0].x;
-            self.shown = prev + (curr - prev) * alpha;
-        }
-    };
-    const RenderSystems = struct { draw: Pass = .{} };
-    const W = WorldWithRender(Stores, Empty, RenderSystems);
-
-    var world: W = undefined;
-    world.init(testing.allocator);
-    defer world.deinit();
-
-    const e = try world.createEntity();
-    try world.stores.pos.insert(e.id, .{ .x = 0, .y = 0 });
-    world.stores.pos.get(e.id).?.x = 10;
-
-    world.render(.{}, 0.25);
-    try testing.expectApproxEqAbs(@as(f32, 2.5), world.render_systems.draw.shown, 1e-5);
 }
