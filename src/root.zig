@@ -38,6 +38,26 @@ pub const ThrottledSystem = @import("system/throttled_system.zig").ThrottledSyst
 pub const ThrottledSystemN = @import("system/throttled_system.zig").ThrottledSystemN;
 pub const Metrics = @import("system/throttled_system.zig").Metrics;
 
+const access_mod = @import("schedule/access.zig");
+pub const Read = access_mod.Read;
+pub const Write = access_mod.Write;
+pub const ReadField = access_mod.ReadField;
+pub const WriteField = access_mod.WriteField;
+pub const ReadSingleton = access_mod.ReadSingleton;
+pub const WriteSingleton = access_mod.WriteSingleton;
+pub const ReadSingletonField = access_mod.ReadSingletonField;
+pub const WriteSingletonField = access_mod.WriteSingletonField;
+pub const Query = access_mod.Query;
+pub const QueryExclude = access_mod.QueryExclude;
+pub const Group = access_mod.Group;
+pub const EventReader = access_mod.EventReader;
+pub const EventWriter = access_mod.EventWriter;
+pub const ThreadAffinity = access_mod.ThreadAffinity;
+
+pub const ConflictGraph = @import("schedule/conflict_graph.zig").ConflictGraph;
+pub const Schedule = @import("schedule/schedule.zig").Schedule;
+pub const stage = @import("schedule/schedule.zig").stage;
+
 test "root - exports generic mechanics without legacy wrappers or device schemas" {
     const Root = @This();
     try std.testing.expect(@hasDecl(Root, "World"));
@@ -51,6 +71,25 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
     try std.testing.expect(@hasDecl(Root, "EntityReserver"));
     try std.testing.expect(@hasDecl(Root, "EventQueue"));
     try std.testing.expect(@hasDecl(Root, "FixedClock"));
+
+    // Schedule & system-access exports
+    try std.testing.expect(@hasDecl(Root, "Schedule"));
+    try std.testing.expect(@hasDecl(Root, "stage"));
+    try std.testing.expect(@hasDecl(Root, "Read"));
+    try std.testing.expect(@hasDecl(Root, "Write"));
+    try std.testing.expect(@hasDecl(Root, "ReadField"));
+    try std.testing.expect(@hasDecl(Root, "WriteField"));
+    try std.testing.expect(@hasDecl(Root, "ReadSingleton"));
+    try std.testing.expect(@hasDecl(Root, "WriteSingleton"));
+    try std.testing.expect(@hasDecl(Root, "ReadSingletonField"));
+    try std.testing.expect(@hasDecl(Root, "WriteSingletonField"));
+    try std.testing.expect(@hasDecl(Root, "Query"));
+    try std.testing.expect(@hasDecl(Root, "QueryExclude"));
+    try std.testing.expect(@hasDecl(Root, "Group"));
+    try std.testing.expect(@hasDecl(Root, "EventReader"));
+    try std.testing.expect(@hasDecl(Root, "EventWriter"));
+    try std.testing.expect(@hasDecl(Root, "ThreadAffinity"));
+    try std.testing.expect(@hasDecl(Root, "ConflictGraph"));
 
     try std.testing.expect(!@hasDecl(Root, "WorldWithGroups"));
     try std.testing.expect(!@hasDecl(Root, "WorldWithRender"));
@@ -76,4 +115,8 @@ test {
     _ = @import("shared/sliding_window.zig");
     _ = @import("query/query.zig");
     _ = @import("system/throttled_system.zig");
+    _ = @import("schedule/access.zig");
+    _ = @import("schedule/conflict_graph.zig");
+    _ = @import("schedule/executor.zig");
+    _ = @import("schedule/schedule.zig");
 }

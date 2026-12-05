@@ -1,5 +1,6 @@
-//! Pure-data World with local platform Frame, user-defined input events in
-//! Singleton(EventQueue(T)), and a FixedClock loop. Platform stays with the caller.
+//! Pure-data World with caller-owned Platform/Frame, user-defined EventQueue,
+//! FixedClock loop, and separate FixedSim + strictly read-only Render schedules
+//! sharing one World with typed RunCtx.
 const std = @import("std");
 const ecs = @import("ecs");
 
@@ -59,24 +60,62 @@ const Stores = struct {
 
 const RenderWorld = ecs.World(.{ .stores = Stores });
 
-fn applyMoveEvents(world: *RenderWorld, dt: f32) void {
-    var speed_x: f32 = 10.0;
-    for (world.stores.move_events.get().items()) |ev| {
-        speed_x += ev.dx;
-    }
-    for (world.stores.pos.valuesMut()) |*p| {
-        p.x += speed_x * dt;
-    }
-    world.stores.move_events.getMut().clearRetainingCapacity();
-}
+const SimCtx = struct {
+    dt: f32,
+};
 
-fn renderSprites(world: *const RenderWorld, frame: *Frame, alpha: f32) void {
-    _ = alpha;
-    for (world.stores.sprite.entities(), world.stores.sprite.values()) |eid, s| {
-        if (world.stores.pos.get(eid)) |p| {
-            frame.drawSprite(p.x, p.y, s.glyph);
+const RenderCtx = struct {
+    frame: *Frame,
+    alpha: f32,
+};
+
+const ApplyMoveEventsSystem = struct {
+    pub fn run(
+        ctx: SimCtx,
+        events: ecs.EventReader(MoveEvent),
+        pos: ecs.Write(Position),
+    ) void {
+        var speed_x: f32 = 10.0;
+        for (events.items()) |ev| {
+            speed_x += ev.dx;
+        }
+        for (pos.valuesMut()) |*p| {
+            p.x += speed_x * ctx.dt;
         }
     }
+};
+
+const ClearMoveEventsSystem = struct {
+    pub fn run(events: ecs.WriteSingleton(ecs.EventQueue(MoveEvent))) void {
+        events.getMut().clearRetainingCapacity();
+    }
+};
+
+const DrawSpritesSystem = struct {
+    pub const thread_affinity = .main_thread;
+
+    pub fn run(
+        ctx: RenderCtx,
+        q: ecs.Query(.{ ecs.Read(Position), ecs.Read(Sprite) }),
+    ) void {
+        _ = ctx.alpha;
+        while (q.next()) |row| {
+            ctx.frame.drawSprite(row.c0.x, row.c0.y, row.c1.glyph);
+        }
+    }
+};
+
+const FixedSimSchedule = ecs.Schedule(RenderWorld, SimCtx, .{
+    ecs.stage(.sim, .{ ApplyMoveEventsSystem, ClearMoveEventsSystem }),
+});
+
+const RenderSchedule = ecs.Schedule(RenderWorld, RenderCtx, .{
+    ecs.stage(.render, .{DrawSpritesSystem}),
+});
+
+comptime {
+    // Compile-time proof that RenderSchedule only takes read-only views over World.
+    std.debug.assert(RenderSchedule.is_read_only);
 }
 
 pub fn main() !void {
@@ -84,10 +123,20 @@ pub fn main() !void {
     defer _ = safe_alloc.deinit();
     const allocator = safe_alloc.allocator();
 
+    var threaded: std.Io.Threaded = .init(allocator, .{ .async_limit = .limited(2) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
     var platform = Platform.init();
 
     var world = RenderWorld.init(allocator);
     defer world.deinit();
+
+    var sim_sched = try FixedSimSchedule.init(allocator);
+    defer sim_sched.deinit();
+
+    var render_sched = try RenderSchedule.init(allocator);
+    defer render_sched.deinit();
 
     const e = try world.createEntity();
     try world.addComponent(e, .pos, .{ .x = 0, .y = 1 });
@@ -96,14 +145,20 @@ pub fn main() !void {
     // Push a platform-agnostic event into World's EventQueue singleton
     try world.stores.move_events.getMut().push(world.allocator, .{ .dx = 0.0 });
 
+    // Drive FixedSimSchedule via FixedClock (multi-threaded)
     var clock = ecs.FixedClock.init(0.5, 5);
     clock.accumulate(0.5);
     while (clock.step()) {
-        applyMoveEvents(&world, clock.step_dt);
+        try sim_sched.runMultiThreaded(&world, .{ .dt = clock.step_dt }, io);
     }
 
+    // Drive strictly read-only RenderSchedule on *const RenderWorld (single-threaded)
     var frame = platform.beginFrame();
-    renderSprites(&world, &frame, clock.alpha());
+    const const_world: *const RenderWorld = &world;
+    try render_sched.runSingleThreaded(const_world, .{
+        .frame = &frame,
+        .alpha = clock.alpha(),
+    });
     platform.present();
 
     const p = world.getComponent(e, .pos).?;
