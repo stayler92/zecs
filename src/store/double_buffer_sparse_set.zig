@@ -24,8 +24,8 @@ pub fn DoubleBufferedSparseSet(comptime T: type) type {
 
         allocator: std.mem.Allocator,
         // Deferred mutations applied in order during swap().
-        // ArrayListUnmanaged makes the no-stored-allocator contract explicit.
-        pending: std.ArrayListUnmanaged(Command),
+        // Unmanaged ArrayList makes the no-stored-allocator contract explicit.
+        pending: std.ArrayList(Command),
 
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{

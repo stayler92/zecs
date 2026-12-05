@@ -8,7 +8,7 @@ These docs describe what the code does today, not design aspirations.
 | Path | Role |
 |------|------|
 | `src/root.zig` | Public exports + `refAllDecls` test pull-in |
-| `src/world.zig` | `World` / `WorldWithGroups` |
+| `src/world.zig` | `World` / `WorldWithGroups` / render walk |
 | `src/entity/constants.zig` | `EntityIdType`, `GenerationType`, `EntityRef` |
 | `src/store/sparse_set.zig` | Default per-entity store + `GroupHook` |
 | `src/group/group.zig` | Full-owning groups |
@@ -24,6 +24,7 @@ These docs describe what the code does today, not design aspirations.
 | `src/store/double_buffer_sparse_set.zig` | Ping-pong + deferred commands |
 | `src/store/sparse_set_sort.zig` | Dense-prefix reorder helper |
 | `examples/movers.zig` | Runnable group + system |
+| `examples/render_observer.zig` | Render systems on World; platform frame outside |
 | `build.zig` | Module `ecs`, `zig build test`, `zig build example` |
 
 `Scene` / `Platform` are **not** in this package. See [roadmap](roadmap.md).
@@ -37,11 +38,13 @@ orchestrator (your main)
     memory pressure pass
     systems.update(dt) in declaration order
     clearTickScoped (command queues)
-  observers read stores                    // renderer, network, tests
-  world.advanceRingBuffers()               // no-op unless a store has advance()
+  var frame = platform.beginFrame()       // platform stays outside World
+  world.render(&frame, alpha)             // alpha blends previousSlice → currentSlice
+  platform.present()
+  world.advanceRingBuffers()              // no-op unless a store has advance()
 ```
 
-The World does not own input, rendering, or a scene stack.
+The World does not own input, platform resources, or a scene stack. It does own render systems. `Empty` is the shared zero-field struct for worlds with no groups or no render systems.
 
 ## Topic index
 
@@ -49,7 +52,7 @@ The World does not own input, rendering, or a scene stack.
 |-----|--------|
 | [01-data-storage](01-data-storage.md) | Stores bag, sparse sets, singletons, ComponentStore |
 | [02-entity-lifecycle](02-entity-lifecycle.md) | Entity ids, generations, create/destroy |
-| [03-systems](03-systems.md) | System contract, order, throttling |
+| [03-systems](03-systems.md) | System contract, order, throttling, render walk |
 | [04-commands](04-commands.md) | Tick-scoped command queues |
 | [05-groups](05-groups.md) | Full-owning groups |
 | [appendix-store-backends](appendix-store-backends.md) | Live vs available store types |

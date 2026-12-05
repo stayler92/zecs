@@ -33,6 +33,21 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_example = b.addRunArtifact(example);
-    const example_step = b.step("example", "Run the movers example");
+
+    const render_example = b.addExecutable(.{
+        .name = "render-observer",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/render_observer.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "ecs", .module = mod },
+            },
+        }),
+    });
+    const run_render_example = b.addRunArtifact(render_example);
+
+    const example_step = b.step("example", "Run the movers and render-observer examples");
     example_step.dependOn(&run_example.step);
+    example_step.dependOn(&run_render_example.step);
 }

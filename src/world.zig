@@ -7,17 +7,20 @@ pub const EntityRef = constants.EntityRef;
 const query_mod = @import("query/query.zig");
 const group_mod = @import("group/group.zig");
 
-// World(Stores, Systems) — empty Groups (default; no hooks).
-// WorldWithGroups(Stores, Systems, Groups) — full-owning groups (EnTT-style).
+// World(Stores, Systems) — empty Groups, empty RenderSystems.
+// WorldWithGroups(Stores, Systems, Groups) — full-owning groups.
+// WorldWithRender(Stores, Systems, RenderSystems) — render systems, no groups.
+// WorldWithGroupsAndRender(Stores, Systems, Groups, RenderSystems) — both.
 //
-// Zig 0.16 has no default type parameters, so the empty-Groups path stays
-// `World(S, Sy)` and group worlds use `WorldWithGroups(S, Sy, G)`.
+// Zig has no default type parameters. `Empty` is the shared zero-field
+// struct for "no groups" and "no render systems".
 //
-//   Stores  - struct whose fields are component stores (SparseSet,
-//             DenseSparseSet, RingBufferedSparseSet, singleton stores).
-//   Systems - struct whose fields are concrete system instances.
-//   Groups  - struct of FullOwning(.{ .field, ... }) markers (default empty).
-//             Both are fully known at comptime; no vtables, no allocator.
+//   Stores        - struct whose fields are component stores (SparseSet,
+//                   DenseSparseSet, RingBufferedSparseSet, singleton stores).
+//   Systems       - struct whose fields are concrete system instances.
+//   Groups        - struct of FullOwning(.{ .field, ... }) markers.
+//   RenderSystems - struct whose fields are concrete render-system instances.
+//                   Fully known at comptime; no vtables, no allocator.
 //
 // Startup (in-place — systems take refs into self.stores):
 //
@@ -41,18 +44,25 @@ const group_mod = @import("group/group.zig");
 //       pub fn update(self: *@This(), dt: f32) void { ... }
 //   };
 //
-// Typical frame (the orchestrator owns input and any observers; World does not):
+// Typical frame (the orchestrator owns input and platform resources):
 //
 //   try input_src.poll(&world.stores.input_state); // optional
 //   try world.tick(dt);              // memory-pressure pass + systems.update(dt)
-//   observer.read(&world.stores);    // renderer, tests, etc. — reads stores directly
-//   world.advanceRingBuffers();      // no-op unless a store declares advance()
+//   var frame = platform.beginFrame();
+//   world.render(&frame, alpha);    // render systems; alpha blends previous → current
+//   platform.present();
+//   world.advanceRingBuffers();     // no-op unless a store declares advance()
 //
+
+/// Shared zero-field struct. Pass this wherever a world has no groups or no
+/// render systems. Each anonymous `struct {}` would be a distinct type.
+pub const Empty = struct {};
+
 pub fn World(
     comptime Stores: type,
     comptime Systems: type,
 ) type {
-    return WorldWithGroups(Stores, Systems, struct {});
+    return WorldWithGroups(Stores, Systems, Empty);
 }
 
 pub fn WorldWithGroups(
@@ -60,10 +70,38 @@ pub fn WorldWithGroups(
     comptime Systems: type,
     comptime Groups: type,
 ) type {
-    comptime group_mod.validateGroups(Stores, Groups);
+    return makeWorld(Stores, Systems, Groups, Empty);
+}
 
-    const store_fields = @typeInfo(Stores).@"struct".fields;
-    const sys_fields = @typeInfo(Systems).@"struct".fields;
+pub fn WorldWithRender(
+    comptime Stores: type,
+    comptime Systems: type,
+    comptime RenderSystems: type,
+) type {
+    return makeWorld(Stores, Systems, Empty, RenderSystems);
+}
+
+pub fn WorldWithGroupsAndRender(
+    comptime Stores: type,
+    comptime Systems: type,
+    comptime Groups: type,
+    comptime RenderSystems: type,
+) type {
+    return makeWorld(Stores, Systems, Groups, RenderSystems);
+}
+
+fn makeWorld(
+    comptime Stores: type,
+    comptime Systems: type,
+    comptime Groups: type,
+    comptime RenderSystems: type,
+) type {
+    comptime group_mod.validateGroups(Stores, Groups);
+    if (@typeInfo(RenderSystems) != .@"struct") @compileError("RenderSystems must be a struct");
+
+    const stores_info = @typeInfo(Stores).@"struct";
+    const sys_info = @typeInfo(Systems).@"struct";
+    const render_info = @typeInfo(RenderSystems).@"struct";
     const Runtime = group_mod.GroupRuntime(Stores, Groups);
 
     return struct {
@@ -73,30 +111,36 @@ pub fn WorldWithGroups(
 
         stores: Stores,
         systems: Systems,
+        render_systems: RenderSystems,
         groups: Runtime,
         allocator: std.mem.Allocator,
         next_entity: EntityIdType,
-        recycled: std.ArrayListUnmanaged(EntityIdType),
+        recycled: std.ArrayList(EntityIdType),
         // Per-id generation counter. Index aligns with entity id.
         // Length grows monotonically with `next_entity`. Bumped on
         // destroyEntity to invalidate any pre-capture EntityRef.
-        generations: std.ArrayListUnmanaged(GenerationType),
+        generations: std.ArrayList(GenerationType),
 
         // Construct stores into this live Self, then bind hooks + system
         // pointers. Do not copy World after init.
         pub fn init(self: *Self, allocator: std.mem.Allocator) void {
             var stores: Stores = undefined;
-            inline for (store_fields) |field| {
-                @field(stores, field.name) = field.type.init(allocator);
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                @field(stores, fname) = FType.init(allocator);
             }
             var systems: Systems = undefined;
-            inline for (sys_fields) |field| {
-                @field(systems, field.name) = .{};
+            inline for (sys_info.field_names) |fname| {
+                @field(systems, fname) = .{};
+            }
+            var render_systems: RenderSystems = undefined;
+            inline for (render_info.field_names) |fname| {
+                @field(render_systems, fname) = .{};
             }
             self.* = .{
                 .allocator = allocator,
                 .stores = stores,
                 .systems = systems,
+                .render_systems = render_systems,
                 .groups = .{},
                 .next_entity = 0,
                 .recycled = .empty,
@@ -113,9 +157,14 @@ pub fn WorldWithGroups(
         fn bind(self: *Self) void {
             self.groups.stores = &self.stores;
             self.groups.wireHooks();
-            inline for (sys_fields) |field| {
-                if (@hasDecl(field.type, "init")) {
-                    @field(self.systems, field.name).init(self);
+            inline for (sys_info.field_names, sys_info.field_types) |fname, FType| {
+                if (@hasDecl(FType, "init")) {
+                    @field(self.systems, fname).init(self);
+                }
+            }
+            inline for (render_info.field_names, render_info.field_types) |fname, FType| {
+                if (@hasDecl(FType, "init")) {
+                    @field(self.render_systems, fname).init(self);
                 }
             }
         }
@@ -136,9 +185,9 @@ pub fn WorldWithGroups(
         /// Safe alternative to SparseSet.clear on a hooked store.
         pub fn clearGroup(self: *Self, comptime group_name: anytype) void {
             const name = @tagName(group_name);
-            const g_fields = @typeInfo(Groups).@"struct".fields;
-            inline for (g_fields, 0..) |gfield, gi| {
-                if (comptime std.mem.eql(u8, gfield.name, name)) {
+            const g_names = @typeInfo(Groups).@"struct".field_names;
+            inline for (g_names, 0..) |gname, gi| {
+                if (comptime std.mem.eql(u8, gname, name)) {
                     self.groups.clearGroupByIndex(gi);
                     return;
                 }
@@ -149,19 +198,19 @@ pub fn WorldWithGroups(
         pub fn deinit(self: *Self) void {
             self.recycled.deinit(self.allocator);
             self.generations.deinit(self.allocator);
-            inline for (store_fields) |field| {
-                @field(self.stores, field.name).deinit();
+            inline for (stores_info.field_names) |fname| {
+                @field(self.stores, fname).deinit();
             }
         }
 
         // Rotate the write index on every store that declares `advance`
         // (RingBufferedSparseSet, DoubleBufferedSparseSet). The orchestrator
-        // calls this after observers and before the next tick. Stores without
+        // calls this after render and before the next tick. Stores without
         // an `advance` method are skipped at comptime.
         pub fn advanceRingBuffers(self: *Self) void {
-            inline for (store_fields) |field| {
-                if (comptime @hasDecl(field.type, "advance")) {
-                    @field(self.stores, field.name).advance();
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                if (comptime @hasDecl(FType, "advance")) {
+                    @field(self.stores, fname).advance();
                 }
             }
         }
@@ -175,9 +224,9 @@ pub fn WorldWithGroups(
         // their sparse array; stores that self-manage their sparse index ignore it.
         pub fn runMemoryPressurePass(self: *Self) !void {
             const budget: EntityIdType = self.next_entity;
-            inline for (store_fields) |field| {
-                if (comptime @hasDecl(field.type, "tickPressurePass")) {
-                    try @field(self.stores, field.name).tickPressurePass(budget);
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                if (comptime @hasDecl(FType, "tickPressurePass")) {
+                    try @field(self.stores, fname).tickPressurePass(budget);
                 }
             }
         }
@@ -192,13 +241,24 @@ pub fn WorldWithGroups(
         // this; other stores skip at comptime.
         pub fn tick(self: *Self, dt: f32) !void {
             try self.runMemoryPressurePass();
-            inline for (sys_fields) |field| {
-                @field(self.systems, field.name).update(dt);
+            inline for (sys_info.field_names) |fname| {
+                @field(self.systems, fname).update(dt);
             }
-            inline for (store_fields) |field| {
-                if (comptime @hasDecl(field.type, "clearTickScoped")) {
-                    @field(self.stores, field.name).clearTickScoped();
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                if (comptime @hasDecl(FType, "clearTickScoped")) {
+                    @field(self.stores, fname).clearTickScoped();
                 }
+            }
+        }
+
+        // Call each render system's render(frame, alpha) in declaration order.
+        // The orchestrator builds the frame from platform resources and
+        // supplies alpha (0 = previous sample, 1 = current). This walk
+        // forwards both. Runs after tick and before advanceRingBuffers.
+        pub fn render(self: *Self, frame: anytype, alpha: f32) void {
+            if (render_info.field_names.len == 0) return;
+            inline for (render_info.field_names) |fname| {
+                @field(self.render_systems, fname).render(frame, alpha);
             }
         }
 
@@ -297,9 +357,9 @@ pub fn WorldWithGroups(
         // protect *external* references; the stores themselves stay
         // tight via this sweep.
         pub fn clearEntityComponents(self: *Self, id: EntityIdType) void {
-            inline for (store_fields) |field| {
-                if (comptime @hasDecl(field.type, "remove")) {
-                    _ = @field(self.stores, field.name).remove(id);
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                if (comptime @hasDecl(FType, "remove")) {
+                    _ = @field(self.stores, fname).remove(id);
                 }
             }
         }
@@ -1112,4 +1172,160 @@ test "World.advanceRingBuffers rotates ring and double-buffered stores" {
     try testing.expectEqual(@as(i32, 1), world.stores.ring.getConst(e.id).?.*);
     try testing.expectEqual(@as(i32, 7), world.stores.dbl.backBuffer().getConst(e.id).?.*);
     try testing.expectEqual(@as(i32, 9), world.stores.plain.getConst(e.id).?.*);
+}
+
+test "render: Empty render systems leave tick as the only walk" {
+    var world: TestWorld = undefined;
+    world.init(testing.allocator);
+    defer world.deinit();
+
+    try world.tick(0.016);
+    world.render(.{}, 0);
+
+    try testing.expectEqual(@as(usize, 1), world.systems.tracker.call_count);
+    try testing.expectEqual(@as(usize, 0), @sizeOf(@TypeOf(world.render_systems)));
+}
+
+test "render: declaration order, init, and post-tick store values" {
+    const Bump = struct {
+        store: *SparseSet(i32) = undefined,
+        id: EntityIdType = 0,
+
+        pub fn init(self: *@This(), world: anytype) void {
+            self.store = &world.stores.health;
+        }
+
+        pub fn update(self: *@This(), _: f32) void {
+            self.store.get(self.id).?.* += 1;
+        }
+    };
+
+    const Marks = struct {
+        items: [2]u8 = .{ 0, 0 },
+        len: usize = 0,
+    };
+
+    const First = struct {
+        bound: bool = false,
+        seen: i32 = 0,
+        store: *SparseSet(i32) = undefined,
+        id: EntityIdType = 0,
+
+        pub fn init(self: *@This(), world: anytype) void {
+            self.store = &world.stores.health;
+            self.bound = true;
+        }
+
+        pub fn render(self: *@This(), marks: anytype, alpha: f32) void {
+            _ = alpha;
+            self.seen = self.store.get(self.id).?.*;
+            marks.items[marks.len] = 1;
+            marks.len += 1;
+        }
+    };
+
+    const Second = struct {
+        calls: usize = 0,
+        alpha: f32 = 0,
+
+        pub fn render(self: *@This(), marks: anytype, alpha: f32) void {
+            self.calls += 1;
+            self.alpha = alpha;
+            marks.items[marks.len] = 2;
+            marks.len += 1;
+        }
+    };
+
+    const Systems = struct { bump: Bump = .{} };
+    const RenderSystems = struct {
+        first: First = .{},
+        second: Second = .{},
+    };
+    const W = WorldWithRender(TestComponentsStores, Systems, RenderSystems);
+
+    var world: W = undefined;
+    world.init(testing.allocator);
+    defer world.deinit();
+
+    try testing.expect(world.render_systems.first.bound);
+
+    const e = try world.createEntity();
+    try world.stores.health.insert(e.id, 10);
+    world.systems.bump.id = e.id;
+    world.render_systems.first.id = e.id;
+
+    try world.tick(0.016);
+    try testing.expectEqual(@as(usize, 0), world.render_systems.second.calls);
+    var marks = Marks{};
+    world.render(&marks, 0.25);
+
+    try testing.expectEqual(@as(u8, 1), marks.items[0]);
+    try testing.expectEqual(@as(u8, 2), marks.items[1]);
+    try testing.expectEqual(@as(usize, 2), marks.len);
+    try testing.expectEqual(@as(i32, 11), world.render_systems.first.seen);
+    try testing.expectEqual(@as(usize, 1), world.render_systems.second.calls);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), world.render_systems.second.alpha, 1e-6);
+}
+
+test "render: group view binds on a render system" {
+    const Pass = struct {
+        view: group_mod.FullOwningGroup(GroupStores, MoverGroups, .movers) = undefined,
+        size: usize = 0,
+
+        pub fn init(self: *@This(), world: anytype) void {
+            self.view = world.groupView(.movers);
+        }
+
+        pub fn render(self: *@This(), frame: anytype, alpha: f32) void {
+            _ = frame;
+            _ = alpha;
+            self.size = self.view.size();
+        }
+    };
+    const RenderSystems = struct { draw: Pass = .{} };
+    const W = WorldWithGroupsAndRender(GroupStores, EmptySystems, MoverGroups, RenderSystems);
+
+    var world: W = undefined;
+    world.init(testing.allocator);
+    defer world.deinit();
+
+    const e = try world.createEntity();
+    try world.stores.pos.insert(e.id, .{ .x = 1, .y = 2 });
+    try world.stores.vel.insert(e.id, .{ .dx = 3, .dy = 4 });
+
+    world.render(.{}, 1);
+    try testing.expectEqual(@as(usize, 1), world.render_systems.draw.size);
+}
+
+test "render: alpha blends previousSlice toward currentSlice" {
+    const Ring = @import("store/ring_buffered_sparse_set.zig").RingBufferedSparseSet;
+    const Stores = struct { pos: Ring(Pos, 2) };
+    const Pass = struct {
+        pos: *Ring(Pos, 2) = undefined,
+        shown: f32 = 0,
+
+        pub fn init(self: *@This(), world: anytype) void {
+            self.pos = &world.stores.pos;
+        }
+
+        pub fn render(self: *@This(), frame: anytype, alpha: f32) void {
+            _ = frame;
+            const prev = self.pos.previousSlice()[0].x;
+            const curr = self.pos.currentSlice()[0].x;
+            self.shown = prev + (curr - prev) * alpha;
+        }
+    };
+    const RenderSystems = struct { draw: Pass = .{} };
+    const W = WorldWithRender(Stores, Empty, RenderSystems);
+
+    var world: W = undefined;
+    world.init(testing.allocator);
+    defer world.deinit();
+
+    const e = try world.createEntity();
+    try world.stores.pos.insert(e.id, .{ .x = 0, .y = 0 });
+    world.stores.pos.get(e.id).?.x = 10;
+
+    world.render(.{}, 0.25);
+    try testing.expectApproxEqAbs(@as(f32, 2.5), world.render_systems.draw.shown, 1e-5);
 }

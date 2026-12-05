@@ -21,9 +21,9 @@ pub fn DenseSparseSet(comptime T: type) type {
         }
 
         allocator: std.mem.Allocator,
-        sparse: std.ArrayListUnmanaged(EntityIdType), // sparse[entity_id] -> dense index
-        entity_ids: std.ArrayListUnmanaged(EntityIdType),
-        values: std.ArrayListUnmanaged(T),
+        sparse: std.ArrayList(EntityIdType), // sparse[entity_id] -> dense index
+        entity_ids: std.ArrayList(EntityIdType),
+        values: std.ArrayList(T),
         mutation_count: usize,
 
         pub fn init(allocator: std.mem.Allocator) Self {

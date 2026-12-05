@@ -25,8 +25,8 @@ pub fn SparseSet(comptime T: type) type {
         // entity_id -> index into dense arrays
         sparse: std.AutoHashMapUnmanaged(EntityIdType, EntityIdType),
         // SoA dense arrays (cache-friendly iteration)
-        entity_ids: std.ArrayListUnmanaged(EntityIdType),
-        values: std.ArrayListUnmanaged(T),
+        entity_ids: std.ArrayList(EntityIdType),
+        values: std.ArrayList(T),
         // Incremented on structural changes (insert new, remove, clear).
         // Captured by iterators to detect mutation during iteration in debug builds.
         mutation_count: usize,

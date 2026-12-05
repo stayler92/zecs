@@ -1,12 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
-
-fn nanoTimestamp() i128 {
-    const S = struct {
-        var threaded: std.Io.Threaded = .init_single_threaded;
-    };
-    return @intCast(std.Io.Timestamp.now(S.threaded.io(), .awake).nanoseconds);
-}
+pub const Metrics = @import("../shared/metrics.zig").Metrics;
+const nanoTimestamp = @import("../shared/helpers.zig").nanoTimestamp;
 
 /// Wraps system `T` so `update` only fires when the accumulator crosses
 /// `interval` seconds. Debt is clamped to `max_debt_multiplier * interval`
@@ -21,29 +16,13 @@ fn nanoTimestamp() i128 {
 ///   ThrottledSystem(FastSystem, 0.0)        // always-tick sentinel
 ///
 /// .metrics is populated in Debug builds and compiled to void in all release modes.
-/// Guard reads with `if (builtin.mode == .Debug) { ... }` in code that must compile
+/// Guard reads with `if (builtin.mode == .debug) { ... }` in code that must compile
 /// in both modes.
 ///
 /// Inner system is accessible via `.inner` for metrics reads etc.
 /// `init` is unconditionally declared and forwards to inner when inner declares it —
 /// the inner @hasDecl is the real gate, not the wrapper.
-const metrics_enabled = builtin.mode == .Debug;
-
-/// Per-system timing metrics. Present only in Debug builds; void in release.
-pub const Metrics = struct {
-    /// Number of times inner.update was called (actual simulation steps).
-    fire_count: u64 = 0,
-    /// Number of times the outer update was called (frame ticks received).
-    tick_count: u64 = 0,
-    /// Total accumulated debt discarded by the clamp (thundering-herd indicator).
-    debt_dropped: f32 = 0.0,
-    /// EMA of inner.update() wall-clock time per call (nanoseconds).
-    update_ns: f64 = 0.0,
-
-    pub fn reset(self: *@This()) void {
-        self.* = .{};
-    }
-};
+const metrics_enabled = builtin.mode == .debug;
 
 pub fn ThrottledSystem(comptime T: type, comptime interval: f32) type {
     return ThrottledSystemCore(T, interval, 5);

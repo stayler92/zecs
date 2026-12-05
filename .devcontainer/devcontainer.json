@@ -15,7 +15,7 @@
   "postStartCommand": "bash .devcontainer/post-start.sh",
   "remoteUser": "vscode",
   "containerEnv": {
-    "ZIG_VERSION": "0.16.0"
+    "ZIG_VERSION": "0.17.0"
   },
   "remoteEnv": {
     "PATH": "/home/vscode/.grok/bin:/home/vscode/.local/bin:${containerEnv:PATH}"

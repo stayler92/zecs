@@ -34,9 +34,9 @@ const Systems = struct { move: MoveSystem };
 const MoversWorld = ecs.WorldWithGroups(Stores, Systems, Groups);
 
 pub fn main() !void {
-    var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = debug_alloc.deinit();
-    const allocator = debug_alloc.allocator();
+    var safe_alloc: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = safe_alloc.deinit();
+    const allocator = safe_alloc.allocator();
 
     var world: MoversWorld = undefined;
     world.init(allocator);

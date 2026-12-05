@@ -22,12 +22,19 @@ _Avoid_: pool, registry, repository
 
 **System**:
 A struct with an `update(dt)` method. Reads and writes components through
-store references. Has no state beyond those references.
-_Avoid_: manager, service, processor
+store references. Has no state beyond those references. The World walks
+these during `tick`.
+_Avoid_: manager, service, processor, render system
+
+**Render system**:
+A struct with a `render(frame, alpha)` method. Reads components through
+store references. `alpha` blends the previous sample toward the current one.
+The World owns these on a separate list and walks them during `render`, after `tick`.
+_Avoid_: system, renderer, render pass
 
 **World**:
-The top-level owner of all stores and systems. Wires them at init and drives
-the tick loop.
+The top-level owner of all stores, systems, and render systems. Wires them
+at init and drives `tick` and `render`.
 _Avoid_: scene (scene is a planned engine primitive, not part of 0.1.0), engine
 
 ## Storage
@@ -62,9 +69,8 @@ _Avoid_: archetype, query cache
 
 **RingBufferedSparseSet(T, N)**:
 A store that holds N value arrays behind a single sparse index and entity-ID
-list. Systems write the current buffer via `ComponentStore(T)`; a renderer
-(or other observer) may read `currentSlice()` / `previousSlice()` for
-interpolation. `advance()` — called by the orchestrator after the observer
+list. Systems write the current buffer via `ComponentStore(T)`; a render
+system may read `currentSlice()` / `previousSlice()` and blend them with the `alpha` passed to `render`. `advance()` — called by the orchestrator after render
 and before the next tick — seeds the next write buffer and rotates
 `write_idx`.
 _Avoid_: double buffer, triple buffer, ring buffer store
@@ -105,8 +111,9 @@ _Avoid_: version, epoch
 - An **Entity** may have zero or more **Components**, one per **Store**
 - A **Store** owns the **Dense array** and **Sparse index** for exactly one component type
 - A **System** holds one `ComponentStore(T)` (or a `FullOwningGroup` view) per component type it touches
-- The **World** owns all concrete **Stores** and all **Systems**; it performs the **Memory pressure pass** before each tick
+- A **Render system** holds the same kind of store view and receives a frame when the World walks `render`
+- The **World** owns all concrete **Stores**, **Systems**, and **Render systems**; it performs the **Memory pressure pass** before each tick
 - `ComponentStore(T)` is a view into a concrete **Store** — it does not own data
-- The game-loop orchestrator owns the **Input source** (and any renderer); the **World** is unaware of both
+- The game-loop orchestrator owns the **Input source** and any platform resources; the **World** is unaware of both
 - The **Input source** writes into the **InputState** store; systems read it via a direct pointer — no vtable
-- Producers push **Commands** into **CommandQueues**; handlers consume them same tick; World calls `clearTickScoped` after systems
+- Producers push **Commands** into **CommandQueues**; handlers consume them same tick; World calls `clearTickScoped` after systems and before render systems run

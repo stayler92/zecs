@@ -14,14 +14,14 @@ pub fn RingBufferedSparseSet(comptime T: type, comptime N: usize) type {
 
         allocator: std.mem.Allocator,
         sparse: std.AutoHashMapUnmanaged(EntityIdType, EntityIdType),
-        entity_ids: std.ArrayListUnmanaged(EntityIdType),
+        entity_ids: std.ArrayList(EntityIdType),
         // N parallel value arrays — all kept at equal length.
         // values[write_idx] is the current write target for update systems.
-        values: [N]std.ArrayListUnmanaged(T),
+        values: [N]std.ArrayList(T),
         write_idx: usize,
 
         pub fn init(allocator: std.mem.Allocator) Self {
-            var vals: [N]std.ArrayListUnmanaged(T) = undefined;
+            var vals: [N]std.ArrayList(T) = undefined;
             for (&vals) |*v| v.* = .empty;
             return .{
                 .allocator = allocator,

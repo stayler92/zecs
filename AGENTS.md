@@ -1,7 +1,7 @@
 # zecs — agent gate
 
 Comptime Zig ECS. Sparse-set storage, optional EnTT-style full-owning groups.
-Package name `zecs`. Import module name `ecs`. Requires **Zig 0.16.0**.
+Package name `zecs`. Import module name `ecs`. Requires **Zig 0.17.0**.
 
 ## Read first (in this order)
 
@@ -24,7 +24,7 @@ Package name `zecs`. Import module name `ecs`. Requires **Zig 0.16.0**.
 - In-place startup: `var world: W = undefined; world.init(allocator);` before inserts. Do not copy World after `init`.
 - After a coherent change: `zig fmt --check . && zig build test`
 - Also run `zig build example` if you touched groups or World init.
-- Do not add `std.debug.print` in tests (Zig 0.16 listen-runner false alarm).
+- Do not add `std.debug.print` in tests (Zig listen-runner false alarm).
 - 0.x is unstable. Do not tell consumers to pin `main`.
 
 ## Git & GitHub workflow

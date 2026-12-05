@@ -4,7 +4,7 @@
 //
 // `CommandQueues(Queues)` is the engine bag: allocator + a pure value-typed
 // `Queues` registry. Each field of `Queues` must be an
-// `ArrayListUnmanaged(T)` (or compatible: deinit/clearRetainingCapacity).
+// `ArrayList(T)` (or compatible: deinit/clearRetainingCapacity).
 // Adding a command type is one field on the consumer's Queues struct.
 //
 // World.tick sweeps any store with `clearTickScoped` via comptime duck
@@ -24,16 +24,16 @@ pub fn CommandQueues(comptime Queues: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            inline for (@typeInfo(Queues).@"struct".fields) |f| {
-                @field(self.queues, f.name).deinit(self.allocator);
+            inline for (@typeInfo(Queues).@"struct".field_names) |fname| {
+                @field(self.queues, fname).deinit(self.allocator);
             }
         }
 
         /// Clear every queue length, retaining capacity. Called by World at
         /// the end of each tick so no command leaks into the next step.
         pub fn clearTickScoped(self: *Self) void {
-            inline for (@typeInfo(Queues).@"struct".fields) |f| {
-                @field(self.queues, f.name).clearRetainingCapacity();
+            inline for (@typeInfo(Queues).@"struct".field_names) |fname| {
+                @field(self.queues, fname).clearRetainingCapacity();
             }
         }
     };
@@ -55,7 +55,7 @@ test "CommandQueues - empty registry init/deinit is a no-op" {
 test "CommandQueues - append then clearTickScoped retains capacity" {
     const Payload = struct { n: u32 };
     const Q = CommandQueues(struct {
-        items: std.ArrayListUnmanaged(Payload) = .empty,
+        items: std.ArrayList(Payload) = .empty,
     });
     var bag = Q.init(testing.allocator);
     defer bag.deinit();
