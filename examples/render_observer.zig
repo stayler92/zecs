@@ -1,10 +1,15 @@
-//! Render systems live on the World and hold read-only `*const SparseSet(T)`
-//! pointers directly. Platform stays with the orchestrator.
+//! Pure-data World with local platform Frame, user-defined input events in
+//! Singleton(EventQueue(T)), and a FixedClock loop. Platform stays with the caller.
 const std = @import("std");
 const ecs = @import("ecs");
 
 const Position = struct { x: f32, y: f32 };
 const Sprite = struct { glyph: u8 };
+
+/// Game-specific input event — schemas stay outside zecs core.
+const MoveEvent = struct {
+    dx: f32,
+};
 
 const max_sprites = 8;
 
@@ -14,7 +19,7 @@ const DrawnSprite = struct {
     glyph: u8,
 };
 
-/// Draw surface for one view. Render systems draw through this type.
+/// Draw surface for one view.
 const Frame = struct {
     sprites: *[max_sprites]DrawnSprite,
     count: *usize,
@@ -26,7 +31,7 @@ const Frame = struct {
     }
 };
 
-/// Consumer resources. The orchestrator owns this; render systems never name it.
+/// Platform resources owned by the caller.
 const Platform = struct {
     sprites: [max_sprites]DrawnSprite = undefined,
     count: usize = 0,
@@ -49,44 +54,30 @@ const Platform = struct {
 const Stores = struct {
     pos: ecs.SparseSet(Position),
     sprite: ecs.SparseSet(Sprite),
+    move_events: ecs.Singleton(ecs.EventQueue(MoveEvent)),
 };
 
-const MoveSystem = struct {
-    pos: *ecs.SparseSet(Position) = undefined,
+const RenderWorld = ecs.World(.{ .stores = Stores });
 
-    pub fn init(self: *@This(), world: anytype) void {
-        self.pos = &world.stores.pos;
+fn applyMoveEvents(world: *RenderWorld, dt: f32) void {
+    var speed_x: f32 = 10.0;
+    for (world.stores.move_events.get().items()) |ev| {
+        speed_x += ev.dx;
     }
+    for (world.stores.pos.valuesMut()) |*p| {
+        p.x += speed_x * dt;
+    }
+    world.stores.move_events.getMut().clearRetainingCapacity();
+}
 
-    pub fn update(self: *@This(), dt: f32) void {
-        for (self.pos.valuesMut()) |*p| {
-            p.x += 10 * dt;
+fn renderSprites(world: *const RenderWorld, frame: *Frame, alpha: f32) void {
+    _ = alpha;
+    for (world.stores.sprite.entities(), world.stores.sprite.values()) |eid, s| {
+        if (world.stores.pos.get(eid)) |p| {
+            frame.drawSprite(p.x, p.y, s.glyph);
         }
     }
-};
-
-const SpritePass = struct {
-    pos: *const ecs.SparseSet(Position) = undefined,
-    sprite: *const ecs.SparseSet(Sprite) = undefined,
-
-    pub fn init(self: *@This(), world: anytype) void {
-        self.pos = &world.stores.pos;
-        self.sprite = &world.stores.sprite;
-    }
-
-    pub fn render(self: *@This(), frame: *Frame, alpha: f32) void {
-        _ = alpha;
-        for (self.sprite.entities(), self.sprite.values()) |eid, s| {
-            if (self.pos.get(eid)) |p| {
-                frame.drawSprite(p.x, p.y, s.glyph);
-            }
-        }
-    }
-};
-
-const Systems = struct { move: MoveSystem };
-const RenderSystems = struct { sprites: SpritePass = .{} };
-const RenderWorld = ecs.WorldWithRender(Stores, Systems, RenderSystems);
+}
 
 pub fn main() !void {
     var safe_alloc: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
@@ -95,20 +86,27 @@ pub fn main() !void {
 
     var platform = Platform.init();
 
-    var world: RenderWorld = undefined;
-    world.init(allocator);
+    var world = RenderWorld.init(allocator);
     defer world.deinit();
 
     const e = try world.createEntity();
-    try world.addComponent(e, &world.stores.pos, .{ .x = 0, .y = 1 });
-    try world.addComponent(e, &world.stores.sprite, .{ .glyph = 'A' });
+    try world.addComponent(e, .pos, .{ .x = 0, .y = 1 });
+    try world.addComponent(e, .sprite, .{ .glyph = 'A' });
 
-    try world.tick(0.5);
+    // Push a platform-agnostic event into World's EventQueue singleton
+    try world.stores.move_events.getMut().push(world.allocator, .{ .dx = 0.0 });
+
+    var clock = ecs.FixedClock.init(0.5, 5);
+    clock.accumulate(0.5);
+    while (clock.step()) {
+        applyMoveEvents(&world, clock.step_dt);
+    }
+
     var frame = platform.beginFrame();
-    world.render(&frame, 1.0);
+    renderSprites(&world, &frame, clock.alpha());
     platform.present();
 
-    const p = world.getComponent(e, &world.stores.pos).?;
+    const p = world.getComponent(e, .pos).?;
     std.debug.assert(p.x == 5 and p.y == 1);
     std.debug.assert(platform.presented == 1);
     std.debug.assert(platform.count == 1);

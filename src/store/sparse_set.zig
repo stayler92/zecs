@@ -3,16 +3,6 @@ const builtin = @import("builtin");
 const EntityIdType = @import("../entity/constants.zig").EntityIdType;
 pub const StoreKind = @import("store_kind.zig").StoreKind;
 
-/// Optional structural-change hook installed by GroupRuntime on full-owning
-/// group member stores. Value-only insert must not invoke these callbacks.
-/// `swapDense` never invokes them.
-pub const GroupHook = struct {
-    ctx: *anyopaque,
-    field_id: u32,
-    on_after_insert: *const fn (ctx: *anyopaque, field_id: u32, entity_id: EntityIdType) void,
-    on_before_remove: *const fn (ctx: *anyopaque, field_id: u32, entity_id: EntityIdType) void,
-};
-
 /// Unmanaged paged sparse set mapping dense, recycled `EntityIdType` keys to
 /// tightly packed Structure-of-Arrays dense storage.
 ///
@@ -45,15 +35,12 @@ pub fn SparseSet(comptime T: type) type {
         /// Incremented on committed structural changes in runtime-safe builds.
         /// Zero-sized in ReleaseFast / ReleaseSmall.
         structural_version: if (track_mutations) usize else void,
-        /// Installed by GroupRuntime during World.init. Null for ungrouped stores.
-        group_hook: ?GroupHook,
 
         pub const empty: Self = .{
             .pages = .empty,
             .entity_ids = .empty,
             .values_storage = if (is_zst) {} else .empty,
             .structural_version = if (track_mutations) 0 else {},
-            .group_hook = null,
         };
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
@@ -133,7 +120,7 @@ pub fn SparseSet(comptime T: type) type {
 
         /// Insert a component for `entity_id`, or overwrite its value in place if
         /// already present. Value-only updates never allocate, invalidate pointers,
-        /// bump `structural_version`, or fire `group_hook`.
+        /// or bump `structural_version`.
         ///
         /// Strong OOM safety: on allocation failure, the store is left completely unchanged.
         pub fn insert(
@@ -193,21 +180,10 @@ pub fn SparseSet(comptime T: type) type {
             if (!is_zst) self.values_storage.appendAssumeCapacity(value);
             self.pages.items[page_idx].?[offset] = dense_idx;
             self.bumpVersion();
-
-            if (self.group_hook) |hook| {
-                hook.on_after_insert(hook.ctx, hook.field_id, entity_id);
-            }
         }
 
         /// O(1) swap-remove. Does not allocate. Returns true if removed, false if absent.
         pub fn remove(self: *Self, entity_id: EntityIdType) bool {
-            if (!self.contains(entity_id)) return false;
-
-            // Fire hook while the entity is still present and addressable via indexOf.
-            if (self.group_hook) |hook| {
-                hook.on_before_remove(hook.ctx, hook.field_id, entity_id);
-            }
-
             const idx = self.indexOf(entity_id) orelse return false;
             self.sparseSlotPtr(entity_id).* = EMPTY;
 
@@ -225,7 +201,6 @@ pub fn SparseSet(comptime T: type) type {
         }
 
         /// Pure dense-slot permute: swaps `entity_ids`, `values`, and sparse indices.
-        /// Does not invoke `group_hook`.
         pub fn swapDense(self: *Self, i: usize, j: usize) void {
             if (i == j) return;
             std.debug.assert(i < self.entity_ids.items.len);
@@ -249,17 +224,7 @@ pub fn SparseSet(comptime T: type) type {
         }
 
         /// Bulk clear in O(count) time, retaining dense capacity and allocated sparse pages.
-        /// Panics when a group hook is installed — use `World.clearGroup` instead.
         pub fn clearRetainingCapacity(self: *Self) void {
-            if (self.group_hook != null) {
-                @panic("SparseSet.clearRetainingCapacity on group-owned store; use World.clearGroup or per-entity remove/destroyEntity");
-            }
-            self.clearRetainingCapacityUnchecked();
-        }
-
-        /// Internal clear without the group-hook guard. For `GroupRuntime` / `World`
-        /// multi-store clear paths that reset group size in sync.
-        pub fn clearRetainingCapacityUnchecked(self: *Self) void {
             for (self.entity_ids.items) |eid| {
                 self.sparseSlotPtr(eid).* = EMPTY;
             }
@@ -269,11 +234,7 @@ pub fn SparseSet(comptime T: type) type {
         }
 
         /// Release all sparse and dense heap memory, resetting the store to empty.
-        /// Panics when a group hook is installed.
         pub fn clearAndFree(self: *Self, allocator: std.mem.Allocator) void {
-            if (self.group_hook != null) {
-                @panic("SparseSet.clearAndFree on group-owned store; use World.clearGroup or per-entity remove/destroyEntity");
-            }
             for (self.pages.items) |maybe_page| {
                 if (maybe_page) |page| allocator.destroy(page);
             }
@@ -596,97 +557,16 @@ test "SparseSet - swapDense permutes entity_ids, values, and sparse pages" {
     try testing.expectEqual(@as(EntityIdType, 20), set.entities()[1]);
 }
 
-const HookCounter = struct {
-    after_insert: usize = 0,
-    before_remove: usize = 0,
-    last_entity: EntityIdType = 0,
-    last_field_id: u32 = 0,
+test "SparseSet - hook-free layout omits group_hook and clearRetainingCapacityUnchecked" {
+    const S = SparseSet(TestValue);
+    try testing.expect(!@hasField(S, "group_hook"));
+    try testing.expect(!@hasDecl(S, "clearRetainingCapacityUnchecked"));
 
-    fn onAfter(ctx: *anyopaque, field_id: u32, entity_id: EntityIdType) void {
-        const self: *HookCounter = @ptrCast(@alignCast(ctx));
-        self.after_insert += 1;
-        self.last_entity = entity_id;
-        self.last_field_id = field_id;
-    }
-
-    fn onBefore(ctx: *anyopaque, field_id: u32, entity_id: EntityIdType) void {
-        const self: *HookCounter = @ptrCast(@alignCast(ctx));
-        self.before_remove += 1;
-        self.last_entity = entity_id;
-        self.last_field_id = field_id;
-    }
-};
-
-test "SparseSet - group_hook timing on insert, value update, remove, swapDense, clearUnchecked" {
-    var set: SparseSet(TestValue) = .empty;
-    defer set.deinit(testing.allocator);
-    var counter: HookCounter = .{};
-
-    const Watcher = struct {
-        set: *SparseSet(TestValue),
-        counter: *HookCounter,
-        saw_on_insert: bool = false,
-        saw_on_remove: bool = false,
-
-        fn onAfter(ctx: *anyopaque, field_id: u32, entity_id: EntityIdType) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.counter.after_insert += 1;
-            self.counter.last_entity = entity_id;
-            self.counter.last_field_id = field_id;
-            self.saw_on_insert = self.set.contains(entity_id) and self.set.indexOf(entity_id) != null;
-        }
-
-        fn onBefore(ctx: *anyopaque, field_id: u32, entity_id: EntityIdType) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.counter.before_remove += 1;
-            self.counter.last_entity = entity_id;
-            self.counter.last_field_id = field_id;
-            self.saw_on_remove = self.set.contains(entity_id) and self.set.indexOf(entity_id) != null;
-        }
-    };
-
-    var watcher: Watcher = .{ .set = &set, .counter = &counter };
-    set.group_hook = .{
-        .ctx = &watcher,
-        .field_id = 7,
-        .on_after_insert = Watcher.onAfter,
-        .on_before_remove = Watcher.onBefore,
-    };
-
-    // Structural insert fires on_after_insert after commit
-    try set.insert(testing.allocator, 5, 50);
-    try testing.expectEqual(@as(usize, 1), counter.after_insert);
-    try testing.expectEqual(@as(u32, 7), counter.last_field_id);
-    try testing.expect(watcher.saw_on_insert);
-
-    // Value-only insert does NOT fire hook
-    try set.insert(testing.allocator, 5, 99);
-    try testing.expectEqual(@as(usize, 1), counter.after_insert);
-    try testing.expectEqual(@as(TestValue, 99), set.get(5).?.*);
-
-    // swapDense does NOT fire hook
-    try set.insert(testing.allocator, 9, 90);
-    const inserts_before_swap = counter.after_insert;
-    set.swapDense(0, 1);
-    try testing.expectEqual(inserts_before_swap, counter.after_insert);
-    try testing.expectEqual(@as(usize, 0), counter.before_remove);
-
-    // remove fires on_before_remove while still addressable
-    try testing.expect(set.remove(9));
-    try testing.expectEqual(@as(usize, 1), counter.before_remove);
-    try testing.expect(watcher.saw_on_remove);
-    try testing.expect(!set.contains(9));
-
-    // OOM insert does NOT fire hook
-    var no_alloc: FailingAllocator = .{ .fail_after = 0, .inner = testing.allocator };
-    const far_id: EntityIdType = @intCast(10 * SparseSet(TestValue).PAGE_SIZE);
-    try testing.expectError(error.OutOfMemory, set.insert(no_alloc.allocator(), far_id, 1));
-    try testing.expectEqual(inserts_before_swap, counter.after_insert);
-
-    // clearRetainingCapacityUnchecked clears without panic
-    set.clearRetainingCapacityUnchecked();
-    try testing.expectEqual(@as(usize, 0), set.count());
-    try testing.expect(!set.contains(5));
+    const expected_size: usize = @sizeOf(std.ArrayList(?*S.Page)) +
+        @sizeOf(std.ArrayList(EntityIdType)) +
+        @sizeOf(std.ArrayList(TestValue)) +
+        (if (comptime builtin.mode.runtimeSafety()) @sizeOf(usize) else 0);
+    try testing.expectEqual(expected_size, @sizeOf(S));
 }
 
 test "SparseSet - structural_version is zero-sized when runtime safety is off" {

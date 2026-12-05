@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const EntityIdType = @import("../entity/constants.zig").EntityIdType;
 const SparseSet = @import("../store/sparse_set.zig").SparseSet;
-const GroupHook = @import("../store/sparse_set.zig").GroupHook;
 const StoreKind = @import("../store/store_kind.zig").StoreKind;
 
 // ---------------------------------------------------------------------------
@@ -114,14 +113,13 @@ fn isEntityStoreType(comptime StoreType: type) bool {
     if (!@hasDecl(StoreType, "store_kind")) return false;
     if (StoreType.store_kind != StoreKind.entity_store) return false;
     if (!@hasDecl(StoreType, "Elem")) return false;
-    if (!@hasField(StoreType, "group_hook")) return false;
     if (!@hasDecl(StoreType, "swapDense")) return false;
     if (!@hasDecl(StoreType, "indexOf")) return false;
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// Group name lookup (for groupView)
+// Comptime group lookup helpers
 // ---------------------------------------------------------------------------
 
 /// Index of the declared Groups field named `name`, or null.
@@ -131,6 +129,37 @@ pub fn findGroupIndexByName(comptime Groups: type, comptime name: []const u8) ?u
         if (comptime std.mem.eql(u8, gname, name)) return i;
     }
     return null;
+}
+
+/// Index of the group that owns `Stores` field `field_name`, or null if ungrouped.
+pub fn findGroupForField(comptime Groups: type, comptime field_name: []const u8) ?usize {
+    const g_types = @typeInfo(Groups).@"struct".field_types;
+    inline for (g_types, 0..) |GType, gi| {
+        inline for (GType.owned_fields) |fname| {
+            if (comptime std.mem.eql(u8, fname, field_name)) return gi;
+        }
+    }
+    return null;
+}
+
+/// Total number of owned stores across all groups in `Groups`.
+pub fn ownedStoreCount(comptime Groups: type) usize {
+    const g_types = @typeInfo(Groups).@"struct".field_types;
+    comptime var total: usize = 0;
+    inline for (g_types) |GType| {
+        total += GType.owned_fields.len;
+    }
+    return total;
+}
+
+/// Flat index into `GroupState.versions` for a given `(group_idx, owned_field_idx)`.
+pub fn ownedStoreSlot(comptime Groups: type, comptime group_idx: usize, comptime field_idx: usize) usize {
+    const g_types = @typeInfo(Groups).@"struct".field_types;
+    comptime var offset: usize = 0;
+    inline for (g_types[0..group_idx]) |GType| {
+        offset += GType.owned_fields.len;
+    }
+    return offset + field_idx;
 }
 
 fn ownedFieldsCollideWithEntities(comptime names: []const []const u8) bool {
@@ -144,9 +173,9 @@ fn ownedFieldsCollideWithEntities(comptime names: []const []const u8) bool {
 // FullOwningGroup view — groupSlice re-derives all prefixes in one size read
 // ---------------------------------------------------------------------------
 
-/// System-facing view over a full-owning group. Holds non-owning `*Stores` and
-/// a pointer to the runtime size. `groupSlice` captures size once so every
-/// returned dense prefix has the same length.
+/// Temporary view over a full-owning group. Holds non-owning `*Stores` and
+/// a pointer to the group's packed prefix size. `groupSlice` captures size once
+/// so every returned dense prefix has the same length.
 pub fn FullOwningGroup(comptime Stores: type, comptime Groups: type, comptime group: anytype) type {
     const group_name = @tagName(group);
     if (!@hasField(Groups, group_name)) {
@@ -211,26 +240,43 @@ pub fn FullOwningGroup(comptime Stores: type, comptime Groups: type, comptime gr
 }
 
 // ---------------------------------------------------------------------------
-// GroupRuntime — sizes + pack/unpack handlers
+// GroupState — pure value metadata + stateless comptime pack/unpack/sync
 // ---------------------------------------------------------------------------
 
-pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
+/// Value-typed group metadata owned by `World` with zero internal pointers.
+/// Zero-sized when `Groups` has no fields.
+///
+/// All operations take `stores: *Stores` explicitly so `World` remains unpinned
+/// and `SparseSet(T)` needs no runtime hook callbacks.
+pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
     const g_info = @typeInfo(Groups).@"struct";
     const num_groups = g_info.field_names.len;
+    const num_owned = ownedStoreCount(Groups);
+    const track_drift = builtin.mode.runtimeSafety() and num_groups > 0;
 
     if (num_groups == 0) {
         return struct {
             const Self = @This();
-            /// Present so World can always take `&self.groups` uniformly.
-            stores: *Stores = undefined,
 
-            pub fn wireHooks(self: *Self) void {
-                _ = self;
-            }
-
-            pub fn groupSizePtr(self: *Self, comptime _: usize) *usize {
+            pub fn groupSizePtr(self: *const Self, comptime _: usize) *const usize {
                 _ = self;
                 unreachable;
+            }
+
+            pub fn syncAll(self: *Self, stores: *Stores) void {
+                _ = self;
+                _ = stores;
+            }
+
+            pub fn hasGroupDrift(self: *const Self, stores: *const Stores, comptime _: usize) bool {
+                _ = self;
+                _ = stores;
+                return false;
+            }
+
+            pub fn assertNoGroupDrift(self: *const Self, stores: *const Stores, comptime _: usize) void {
+                _ = self;
+                _ = stores;
             }
         };
     }
@@ -239,64 +285,18 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
         const Self = @This();
 
         sizes: [num_groups]usize = @splat(0),
-        stores: *Stores = undefined,
+        /// Last known `structuralVersion()` of each owned store in runtime-safe builds.
+        /// Used to catch accidental unmediated raw mutations to group-owned `SparseSet`s.
+        versions: if (track_drift) [num_owned]usize else void = if (track_drift) @splat(0) else {},
 
-        pub fn wireHooks(self: *Self) void {
-            inline for (g_info.field_types, 0..) |GType, gi| {
-                const owned = GType.owned_fields;
-                inline for (owned, 0..) |fname, fi| {
-                    const field_id: u32 = @intCast(gi * 64 + fi);
-                    const store = &@field(self.stores.*, fname);
-                    store.group_hook = GroupHook{
-                        .ctx = self,
-                        .field_id = field_id,
-                        .on_after_insert = makeAfterInsert(gi, fname),
-                        .on_before_remove = makeBeforeRemove(gi, fname),
-                    };
-                }
-            }
-        }
-
-        pub fn groupSizePtr(self: *Self, comptime group_idx: usize) *usize {
+        pub fn groupSizePtr(self: *const Self, comptime group_idx: usize) *const usize {
             return &self.sizes[group_idx];
         }
 
-        pub fn clearGroupByIndex(self: *Self, comptime group_idx: usize) void {
-            const owned = g_info.field_types[group_idx].owned_fields;
-            inline for (owned) |fname| {
-                @field(self.stores.*, fname).clearRetainingCapacityUnchecked();
-            }
-            self.sizes[group_idx] = 0;
-        }
-
-        fn makeAfterInsert(
-            comptime group_idx: usize,
-            comptime field_name: []const u8,
-        ) *const fn (*anyopaque, u32, EntityIdType) void {
-            return struct {
-                fn f(ctx: *anyopaque, field_id: u32, entity_id: EntityIdType) void {
-                    _ = field_id;
-                    const rt: *Self = @ptrCast(@alignCast(ctx));
-                    rt.afterInsert(group_idx, field_name, entity_id);
-                }
-            }.f;
-        }
-
-        fn makeBeforeRemove(
-            comptime group_idx: usize,
-            comptime field_name: []const u8,
-        ) *const fn (*anyopaque, u32, EntityIdType) void {
-            return struct {
-                fn f(ctx: *anyopaque, field_id: u32, entity_id: EntityIdType) void {
-                    _ = field_id;
-                    const rt: *Self = @ptrCast(@alignCast(ctx));
-                    rt.beforeRemove(group_idx, field_name, entity_id);
-                }
-            }.f;
-        }
-
-        fn afterInsert(
+        /// O(1) incremental pack after inserting `entity_id` into owned `field_name`.
+        pub fn packEntity(
             self: *Self,
+            stores: *Stores,
             comptime group_idx: usize,
             comptime field_name: []const u8,
             entity_id: EntityIdType,
@@ -304,31 +304,44 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             const owned = g_info.field_types[group_idx].owned_fields;
             const size = self.sizes[group_idx];
 
-            const primary = &@field(self.stores.*, field_name);
-            const idx = primary.indexOf(entity_id) orelse return;
-            if (idx < size) return; // already a member
+            const primary = &@field(stores.*, field_name);
+            const idx = primary.indexOf(entity_id) orelse {
+                self.recordGroupVersions(stores, group_idx);
+                return;
+            };
+            if (idx < size) {
+                self.recordGroupVersions(stores, group_idx);
+                return; // already packed
+            }
 
             // Incomplete membership -> leave outside prefix.
             inline for (owned) |fname| {
                 if (comptime std.mem.eql(u8, fname, field_name)) continue;
-                if (!@field(self.stores.*, fname).contains(entity_id)) return;
+                if (!@field(stores.*, fname).contains(entity_id)) {
+                    self.recordGroupVersions(stores, group_idx);
+                    return;
+                }
             }
 
             // Pack: swap entity into dense slot `size` on every owned store.
             inline for (owned) |fname| {
-                const store = &@field(self.stores.*, fname);
+                const store = &@field(stores.*, fname);
                 const eidx = store.indexOf(entity_id).?;
                 store.swapDense(eidx, size);
             }
             self.sizes[group_idx] = size + 1;
+            self.recordGroupVersions(stores, group_idx);
 
             if (builtin.mode.runtimeSafety()) {
-                self.debugAssertMember(group_idx, entity_id);
+                self.debugAssertMember(stores, group_idx, entity_id);
             }
         }
 
-        fn beforeRemove(
+        /// O(1) incremental unpack BEFORE removing `entity_id` from owned `field_name`.
+        /// Caller must call `recordGroupVersions` after performing the removal.
+        pub fn unpackEntity(
             self: *Self,
+            stores: *Stores,
             comptime group_idx: usize,
             comptime field_name: []const u8,
             entity_id: EntityIdType,
@@ -337,30 +350,142 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             const size = self.sizes[group_idx];
             if (size == 0) return;
 
-            const primary = &@field(self.stores.*, field_name);
+            const primary = &@field(stores.*, field_name);
             const idx = primary.indexOf(entity_id) orelse return;
             if (idx >= size) return; // not a member of the packed prefix
 
             if (builtin.mode.runtimeSafety()) {
-                self.debugAssertMember(group_idx, entity_id);
+                self.debugAssertMember(stores, group_idx, entity_id);
             }
 
             const s = size - 1;
             // Unpack: swap with last packed slot on all owned stores.
             inline for (owned) |fname| {
-                const store = &@field(self.stores.*, fname);
+                const store = &@field(stores.*, fname);
                 const eidx = store.indexOf(entity_id).?;
                 store.swapDense(eidx, s);
             }
             self.sizes[group_idx] = s;
         }
 
-        fn debugAssertMember(self: *Self, comptime group_idx: usize, entity_id: EntityIdType) void {
+        /// Clear every owned store of `group_idx` retaining capacity and reset size to 0.
+        pub fn clearGroup(self: *Self, stores: *Stores, comptime group_idx: usize) void {
+            const owned = g_info.field_types[group_idx].owned_fields;
+            inline for (owned) |fname| {
+                @field(stores.*, fname).clearRetainingCapacity();
+            }
+            self.sizes[group_idx] = 0;
+            self.recordGroupVersions(stores, group_idx);
+        }
+
+        /// Linear-time in-place partition reconciling `group_idx` after bulk raw store loads.
+        pub fn syncGroup(self: *Self, stores: *Stores, comptime group_idx: usize) void {
+            const owned = g_info.field_types[group_idx].owned_fields;
+
+            // Choose the smallest owned store as the scan driver.
+            var min_idx: usize = 0;
+            var min_count: usize = @field(stores.*, owned[0]).count();
+            inline for (owned[1..], 1..) |fname, i| {
+                const c = @field(stores.*, fname).count();
+                if (c < min_count) {
+                    min_count = c;
+                    min_idx = i;
+                }
+            }
+
+            if (min_count == 0) {
+                self.sizes[group_idx] = 0;
+                self.recordGroupVersions(stores, group_idx);
+                return;
+            }
+
+            var write_idx: usize = 0;
+            inline for (owned, 0..) |driver_name, di| {
+                if (min_idx == di) {
+                    const driver = &@field(stores.*, driver_name);
+                    const n = driver.count();
+                    var i: usize = 0;
+                    while (i < n) : (i += 1) {
+                        const eid = driver.entities()[i];
+                        var in_all = true;
+                        inline for (owned) |fname| {
+                            if (comptime std.mem.eql(u8, fname, driver_name)) continue;
+                            if (!@field(stores.*, fname).contains(eid)) {
+                                in_all = false;
+                                break;
+                            }
+                        }
+                        if (in_all) {
+                            inline for (owned) |fname| {
+                                const store = &@field(stores.*, fname);
+                                const eidx = store.indexOf(eid).?;
+                                store.swapDense(eidx, write_idx);
+                            }
+                            write_idx += 1;
+                        }
+                    }
+                }
+            }
+
+            self.sizes[group_idx] = write_idx;
+            self.recordGroupVersions(stores, group_idx);
+        }
+
+        /// Reconcile every declared `FullOwning` group in `Groups`.
+        pub fn syncAll(self: *Self, stores: *Stores) void {
+            inline for (0..num_groups) |gi| {
+                self.syncGroup(stores, gi);
+            }
+        }
+
+        /// Snapshot current `structuralVersion()` of all owned stores in `group_idx`.
+        pub fn recordGroupVersions(self: *Self, stores: *const Stores, comptime group_idx: usize) void {
+            if (comptime !track_drift) return;
+            const owned = g_info.field_types[group_idx].owned_fields;
+            inline for (owned, 0..) |fname, fi| {
+                const slot = comptime ownedStoreSlot(Groups, group_idx, fi);
+                self.versions[slot] = @field(stores.*, fname).structuralVersion();
+            }
+        }
+
+        /// Returns true in runtime-safe builds if any owned store of `group_idx` was
+        /// structurally mutated outside `World` methods since the last pack/unpack/sync.
+        pub fn hasGroupDrift(self: *const Self, stores: *const Stores, comptime group_idx: usize) bool {
+            if (comptime !track_drift) return false;
+            const owned = g_info.field_types[group_idx].owned_fields;
+            inline for (owned, 0..) |fname, fi| {
+                const slot = comptime ownedStoreSlot(Groups, group_idx, fi);
+                if (@field(stores.*, fname).structuralVersion() != self.versions[slot]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// Panics in runtime-safe builds if any owned store of `group_idx` drifted.
+        pub fn assertNoGroupDrift(self: *const Self, stores: *const Stores, comptime group_idx: usize) void {
+            if (comptime !track_drift) return;
+            const gname = g_info.field_names[group_idx];
+            const owned = g_info.field_types[group_idx].owned_fields;
+            inline for (owned, 0..) |fname, fi| {
+                const slot = comptime ownedStoreSlot(Groups, group_idx, fi);
+                const actual = @field(stores.*, fname).structuralVersion();
+                const expected = self.versions[slot];
+                if (actual != expected) {
+                    std.debug.panic(
+                        "FullOwning group '{s}' store '{s}' was structurally mutated outside World (version {d} != {d}); use World.addComponent/removeComponent/clearGroup or call World.syncGroups()",
+                        .{ gname, fname, actual, expected },
+                    );
+                }
+            }
+        }
+
+        fn debugAssertMember(self: *const Self, stores: *const Stores, comptime group_idx: usize, entity_id: EntityIdType) void {
             const owned = g_info.field_types[group_idx].owned_fields;
             const size = self.sizes[group_idx];
             var first_idx: ?usize = null;
             inline for (owned) |fname| {
-                const store = &@field(self.stores.*, fname);
+                const store = &@field(stores.*, fname);
                 const eidx = store.indexOf(entity_id) orelse {
                     std.debug.panic("group member missing from store '{s}'", .{fname});
                 };
@@ -377,10 +502,10 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             }
             var i: usize = 0;
             while (i < size) : (i += 1) {
-                const first_store = &@field(self.stores.*, owned[0]);
+                const first_store = &@field(stores.*, owned[0]);
                 const eid = first_store.entities()[i];
                 inline for (owned) |fname| {
-                    const store = &@field(self.stores.*, fname);
+                    const store = &@field(stores.*, fname);
                     if (store.entities()[i] != eid) {
                         std.debug.panic("group prefix entity mismatch at {d} on '{s}'", .{ i, fname });
                     }
@@ -476,17 +601,22 @@ test "ownedFieldsCollideWithEntities - rejects entities store name" {
     try testing.expect(!ownedFieldsCollideWithEntities(&.{ "pos", "vel" }));
 }
 
-test "findGroupIndexByName - matches Groups field name" {
+test "findGroupIndexByName and findGroupForField" {
     const Groups = struct {
         movers: FullOwning(.{ .pos, .vel }),
     };
-    const idx = comptime findGroupIndexByName(Groups, "movers");
-    try testing.expectEqual(@as(?usize, 0), idx);
-    const miss = comptime findGroupIndexByName(Groups, "renderables");
-    try testing.expect(miss == null);
+    try testing.expectEqual(@as(?usize, 0), comptime findGroupIndexByName(Groups, "movers"));
+    try testing.expectEqual(@as(?usize, null), comptime findGroupIndexByName(Groups, "renderables"));
+    try testing.expectEqual(@as(?usize, 0), comptime findGroupForField(Groups, "pos"));
+    try testing.expectEqual(@as(?usize, 0), comptime findGroupForField(Groups, "vel"));
+    try testing.expectEqual(@as(?usize, null), comptime findGroupForField(Groups, "sprite"));
 }
 
-test "FullOwningGroup - groupSlice lengths equal size, entities is const, supports ZST tags" {
+test "GroupState - empty Groups is zero-sized" {
+    try testing.expectEqual(@as(usize, 0), @sizeOf(GroupState(TestStores, struct {})));
+}
+
+test "GroupState - packEntity, unpackEntity, clearGroup, and ZST FullOwningGroup" {
     const Groups = struct {
         active_pos: FullOwning(.{ .pos, .active }),
     };
@@ -505,16 +635,19 @@ test "FullOwningGroup - groupSlice lengths equal size, entities is const, suppor
         stores.wallet.deinit(testing.allocator);
     }
 
-    var rt: GroupRuntime(TestStores, Groups) = .{ .stores = &stores };
-    rt.wireHooks();
-
+    var state: GroupState(TestStores, Groups) = .{};
     const View = FullOwningGroup(TestStores, Groups, .active_pos);
-    const view: View = .{ .stores = &stores, .size_ptr = rt.groupSizePtr(0) };
 
     try stores.pos.insert(testing.allocator, 1, .{ .x = 1, .y = 2 });
-    try testing.expectEqual(@as(usize, 0), view.size());
+    state.packEntity(&stores, 0, "pos", 1);
+    try testing.expectEqual(@as(usize, 0), state.sizes[0]);
+    try testing.expect(!state.hasGroupDrift(&stores, 0));
 
     try stores.active.insert(testing.allocator, 1, .{});
+    state.packEntity(&stores, 0, "active", 1);
+    try testing.expect(!state.hasGroupDrift(&stores, 0));
+
+    const view: View = .{ .stores = &stores, .size_ptr = state.groupSizePtr(0) };
     const g = view.groupSlice();
     try testing.expectEqual([]const EntityIdType, @TypeOf(g.entities));
     try testing.expectEqual(@as(usize, 1), view.size());
@@ -525,4 +658,68 @@ test "FullOwningGroup - groupSlice lengths equal size, entities is const, suppor
 
     view.groupSlice().pos[0].x = 99;
     try testing.expectEqual(@as(f32, 99), stores.pos.get(1).?.x);
+
+    // Unpack + remove
+    state.unpackEntity(&stores, 0, "active", 1);
+    _ = stores.active.remove(1);
+    state.recordGroupVersions(&stores, 0);
+    try testing.expectEqual(@as(usize, 0), view.size());
+    try testing.expect(!state.hasGroupDrift(&stores, 0));
+
+    // Clear group
+    try stores.active.insert(testing.allocator, 1, .{});
+    state.packEntity(&stores, 0, "active", 1);
+    try testing.expectEqual(@as(usize, 1), view.size());
+    state.clearGroup(&stores, 0);
+    try testing.expectEqual(@as(usize, 0), view.size());
+    try testing.expectEqual(@as(usize, 0), stores.pos.count());
+    try testing.expectEqual(@as(usize, 0), stores.active.count());
+    try testing.expect(!state.hasGroupDrift(&stores, 0));
+}
+
+test "GroupState - drift detection catches unmediated raw insert and syncGroup reconciles" {
+    const Groups = struct {
+        movers: FullOwning(.{ .pos, .vel }),
+    };
+    var stores: TestStores = .{
+        .pos = .empty,
+        .vel = .empty,
+        .sprite = .empty,
+        .active = .empty,
+        .wallet = Singleton(TestWallet).init(testing.allocator),
+    };
+    defer {
+        stores.pos.deinit(testing.allocator);
+        stores.vel.deinit(testing.allocator);
+        stores.sprite.deinit(testing.allocator);
+        stores.active.deinit(testing.allocator);
+        stores.wallet.deinit(testing.allocator);
+    }
+
+    var state: GroupState(TestStores, Groups) = .{};
+
+    // Raw bulk inserts bypassing GroupState
+    try stores.pos.insert(testing.allocator, 10, .{ .x = 10, .y = 0 });
+    try stores.pos.insert(testing.allocator, 20, .{ .x = 20, .y = 0 });
+    try stores.pos.insert(testing.allocator, 30, .{ .x = 30, .y = 0 });
+    try stores.vel.insert(testing.allocator, 30, .{ .dx = 3, .dy = 0 });
+    try stores.vel.insert(testing.allocator, 10, .{ .dx = 1, .dy = 0 });
+    try stores.vel.insert(testing.allocator, 40, .{ .dx = 4, .dy = 0 });
+
+    if (builtin.mode.runtimeSafety()) {
+        try testing.expect(state.hasGroupDrift(&stores, 0));
+    } else {
+        try testing.expect(!state.hasGroupDrift(&stores, 0));
+    }
+
+    state.syncAll(&stores);
+    try testing.expect(!state.hasGroupDrift(&stores, 0));
+    try testing.expectEqual(@as(usize, 2), state.sizes[0]);
+
+    // Prefix [0..2) must contain exactly {10, 30} aligned across both stores
+    for (0..2) |i| {
+        const eid = stores.pos.entities()[i];
+        try testing.expectEqual(eid, stores.vel.entities()[i]);
+        try testing.expect(eid == 10 or eid == 30);
+    }
 }
