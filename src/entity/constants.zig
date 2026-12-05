@@ -28,12 +28,12 @@ pub const EntityRef = struct {
     }
 };
 
-pub fn isAlive(generations: *const std.ArrayListUnmanaged(GenerationType), ref: EntityRef) bool {
+pub fn isAlive(generations: *const std.ArrayList(GenerationType), ref: EntityRef) bool {
     if (ref.id >= generations.items.len) return false;
     return generations.items[ref.id] == ref.gen;
 }
 
-pub fn getComponent(comptime T: type, generations: *const std.ArrayListUnmanaged(GenerationType), ref: EntityRef, store: ComponentStore(T)) ?*T {
+pub fn getComponent(comptime T: type, generations: *const std.ArrayList(GenerationType), ref: EntityRef, store: ComponentStore(T)) ?*T {
     if (!isAlive(generations, ref)) return null;
     return store.get(ref.id);
 }

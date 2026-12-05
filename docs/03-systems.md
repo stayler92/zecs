@@ -12,6 +12,9 @@ World.tick(dt):
   inline for Systems fields (declaration order = causality):
     system.update(dt)
   stores with clearTickScoped: clear
+World.render(frame, alpha):
+  inline for RenderSystems fields (declaration order = draw order):
+    render_system.render(frame, alpha)
 ```
 
 No system vtables — concrete structs, comptime field walk.
@@ -54,6 +57,33 @@ Hot paths call `groupSlice()` every `update` (never cache those slices from
 dense array, suffix included. Use `groupSlice()` for the packed prefix.
 
 Producer-before-handler is enforced only by field order.
+
+## Render systems
+
+A render system is a concrete struct the World stores on `render_systems` and walks from `render(frame, alpha)`. It is a separate list from `Systems`. `tick` does not call it.
+
+| Member | Required? | Role |
+|--------|-----------|------|
+| `init(self, world: anytype)` | Optional | Bind store views / pointers; called from `World.init` |
+| `render(self, frame, alpha: f32)` | Yes | Draw through the caller-supplied frame |
+
+`frame` is `anytype`. `alpha` blends a ring buffer's `previousSlice` toward `currentSlice` (`0` previous, `1` current). The orchestrator owns that fraction (fixed-step remainder over the step) and the platform resources: it `beginFrame`s, passes `&frame` and `alpha` to `world.render`, then `present`s. zecs does not name those platform methods. Declaration order is draw order. The walk reads stores. It runs after `tick` (commands already cleared) and before `advanceRingBuffers`.
+
+Worlds with no render systems use `Empty`. `render` on that list is an empty walk.
+
+```zig
+const RenderSystems = struct {
+    background: BackgroundPass = .{},
+    sprites: SpritePass = .{},
+};
+const W = ecs.WorldWithGroupsAndRender(Stores, Systems, Groups, RenderSystems);
+
+try world.tick(dt);
+var frame = platform.beginFrame();
+world.render(&frame, alpha);
+platform.present();
+world.advanceRingBuffers();
+```
 
 ## ThrottledSystem
 

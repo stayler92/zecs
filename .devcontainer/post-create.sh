@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ZIG_VERSION="${ZIG_VERSION:-0.16.0}"
+ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 INSTALL_ROOT="/usr/local"
 USER_BIN="${HOME}/.local/bin"
 mkdir -p "${USER_BIN}"

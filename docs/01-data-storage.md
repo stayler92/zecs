@@ -5,8 +5,10 @@ How data is held.
 ## Mental model
 
 ```text
-World(Stores, Systems)                    // empty Groups (default)
-WorldWithGroups(Stores, Systems, Groups)  // full-owning groups
+World(Stores, Systems)                                      // Empty groups, Empty render systems
+WorldWithGroups(Stores, Systems, Groups)                    // full-owning groups
+WorldWithRender(Stores, Systems, RenderSystems)
+WorldWithGroupsAndRender(Stores, Systems, Groups, RenderSystems)
   │
   ├─ stores: Stores             // plain struct of containers
   │    ├─ per-entity            SparseSet / Dense / Ring / DoubleBuffered
@@ -16,26 +18,30 @@ WorldWithGroups(Stores, Systems, Groups)  // full-owning groups
   │
   ├─ groups: GroupRuntime       // sizes + hooks
   │
-  └─ systems: Systems           // ComponentStore / FullOwningGroup / concrete pointers
+  ├─ systems: Systems           // ComponentStore / FullOwningGroup / concrete pointers
+  │
+  └─ render_systems: RenderSystems
 ```
 
 ## Stores bag
 
-A world is parameterized at comptime by two or three structs:
+A world is parameterized at comptime by two, three, or four structs:
 
 ```zig
 pub fn World(comptime Stores: type, comptime Systems: type) type
-// alias of WorldWithGroups(Stores, Systems, struct {})
+// alias of WorldWithGroups(Stores, Systems, Empty)
 
 pub fn WorldWithGroups(
     comptime Stores: type,
     comptime Systems: type,
     comptime Groups: type,
 ) type
+// RenderSystems = Empty
+
+pub const Empty = struct {};
 ```
 
-Zig 0.16 has no default type parameters, so empty Groups stays `World(S, Sy)`
-and group worlds use `WorldWithGroups(S, Sy, G)`.
+Zig has no default type parameters. `Empty` is one shared zero-field struct, so "no groups" and "no render systems" are the same type. Group worlds use `WorldWithGroups`. Render lists use `WorldWithRender` or `WorldWithGroupsAndRender`.
 
 `Stores` is a plain struct whose fields **are** the containers. There is no
 runtime component registry.
@@ -44,7 +50,7 @@ runtime component registry.
 
 `World.init` is in-place (`fn init(self: *Self, allocator)`). It loops store
 fields at comptime and calls each field’s `init(allocator)`, then binds group
-hooks and each system’s `init(world)` into that live World. Every store-shaped
+hooks and each system's and render system's `init(world)` into that live World. Every store-shaped
 field (including `InputState` and `CommandQueues`) implements that shape so
 construction is uniform. `deinit` mirrors the store loop. Do not copy World
 after `init`.

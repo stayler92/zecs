@@ -1,7 +1,7 @@
 # zecs
 
 A comptime [entity-component-system](https://en.wikipedia.org/wiki/Entity_component_system)
-library for [Zig](https://ziglang.org/) 0.16.
+library for [Zig](https://ziglang.org/) 0.17.
 
 Entities are numeric IDs with generation counters. Components are plain data
 in typed, contiguous arrays. Systems are concrete structs whose `update(dt)`
@@ -36,14 +36,14 @@ const ecs = @import("ecs");
 
 The package name is `zecs`. The module you import is `ecs`.
 
-Requires **Zig 0.16.0**.
+Requires **Zig 0.17.0**.
 
 ## Codespaces
 
 This repo has a GitHub Codespaces / Dev Containers workspace:
 
 - Ubuntu base image
-- Zig **0.16.0** + ZLS when a matching release exists
+- Zig **0.17.0** + ZLS when a matching release exists
 - Grok Build CLI (`grok`)
 - `ziglang.vscode-zig`
 
@@ -57,7 +57,7 @@ network; local Dev Containers is the fallback.
 Once the terminal is up:
 
 ```sh
-zig version                 # 0.16.0
+zig version                 # 0.17.0
 zig fmt --check .
 zig build test
 zig build example

@@ -10,6 +10,8 @@ public API may change without a major bump. Pin consumers to a tag.
 
 ### Changed
 
+- Updated toolchain requirement to **Zig 0.17.0** (migrated `@typeInfo` struct reflection to SoA `field_names`/`field_types`, replaced `**` with `@splat`, `std.meta.Tuple` with `@Tuple`, and cleaned up Zig 0.17 deprecations including `std.ArrayList`, `std.heap.SafeAllocator`, `builtin.mode == .debug`, and `builtin.mode.runtimeSafety()`).
+- `makeQueries` now takes `comptime Stores: type` instead of `[]const std.builtin.Type.StructField` (removed in Zig 0.17.0).
 - Source files are grouped by role (`entity/`, `store/`, `group/`, `query/`,
   `command/`, `input/`, `system/`). Exports from the `ecs` module are unchanged.
 

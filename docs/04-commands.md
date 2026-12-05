@@ -9,7 +9,7 @@ channel. Not an event bus: commands are requests for this tick, then gone.
 producers (same sim step, before handlers, by Systems field order)
         │
         ▼
-  CommandQueues(Queues)     // one ArrayListUnmanaged per payload type
+  CommandQueues(Queues)     // one ArrayList per payload type
         │
         ▼
 consumers (later Systems fields)
@@ -27,7 +27,7 @@ The consumer owns payload types:
 ```zig
 pub const Jump = struct { entity: ecs.EntityRef };
 pub const Queues = struct {
-    jumps: std.ArrayListUnmanaged(Jump) = .empty,
+    jumps: std.ArrayList(Jump) = .empty,
 };
 pub const Commands = ecs.CommandQueues(Queues);
 
@@ -36,7 +36,7 @@ pub const Commands = ecs.CommandQueues(Queues);
 ```
 
 Each `Queues` field must support `deinit(allocator)` and
-`clearRetainingCapacity()` (`ArrayListUnmanaged` does).
+`clearRetainingCapacity()` (`ArrayList` does).
 
 World sweeps any store that declares `clearTickScoped` at the end of
 `tick`. Capacity is retained.

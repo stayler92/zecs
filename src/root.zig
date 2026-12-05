@@ -5,6 +5,9 @@ const std = @import("std");
 
 pub const World = @import("world.zig").World;
 pub const WorldWithGroups = @import("world.zig").WorldWithGroups;
+pub const WorldWithRender = @import("world.zig").WorldWithRender;
+pub const WorldWithGroupsAndRender = @import("world.zig").WorldWithGroupsAndRender;
+pub const Empty = @import("world.zig").Empty;
 
 pub const EntityIdType = @import("entity/constants.zig").EntityIdType;
 pub const GenerationType = @import("entity/constants.zig").GenerationType;

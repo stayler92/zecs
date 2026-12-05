@@ -5,16 +5,16 @@ const constants = @import("../entity/constants.zig");
 const EntityIdType = constants.EntityIdType;
 
 /// Free entry point — runs a query against any Stores struct.
-pub fn query(stores: anytype, comptime Components: []const type) makeQueries(@typeInfo(@TypeOf(stores.*)).@"struct".fields).Query(Components) {
+pub fn query(stores: anytype, comptime Components: []const type) makeQueries(@TypeOf(stores.*)).Query(Components) {
     const Stores = @TypeOf(stores.*);
-    const store_fields = @typeInfo(Stores).@"struct".fields;
-    const QMod = makeQueries(store_fields);
+    const store_names = @typeInfo(Stores).@"struct".field_names;
+    const QMod = makeQueries(Stores);
     const Q = QMod.Query(Components);
     var q: Q = undefined;
 
     inline for (Components, 0..) |C, i| {
         const fi = comptime QMod.storeFieldIndexFor(C);
-        const fname = store_fields[fi].name;
+        const fname = store_names[fi];
         const sptr = &@field(stores, fname);
         @field(q.store_ptrs, std.fmt.comptimePrint("{d}", .{i})) = sptr;
     }
@@ -23,7 +23,7 @@ pub fn query(stores: anytype, comptime Components: []const type) makeQueries(@ty
     var driver_idx: usize = 0;
     inline for (Components, 0..) |C, i| {
         const fi = comptime QMod.storeFieldIndexFor(C);
-        const sptr = &@field(stores, store_fields[fi].name);
+        const sptr = &@field(stores, store_names[fi]);
         const cnt = sptr.getCount();
         if (cnt < min_count) {
             min_count = cnt;
@@ -34,7 +34,7 @@ pub fn query(stores: anytype, comptime Components: []const type) makeQueries(@ty
     inline for (Components, 0..) |C, i| {
         if (i == driver_idx) {
             const fi = comptime QMod.storeFieldIndexFor(C);
-            const sptr = &@field(stores, store_fields[fi].name);
+            const sptr = &@field(stores, store_names[fi]);
             q.driver_ids = sptr.entity_ids.items;
         }
     }
@@ -46,22 +46,22 @@ pub fn queryExclude(
     stores: anytype,
     comptime Include: []const type,
     comptime Exclude: []const type,
-) makeQueries(@typeInfo(@TypeOf(stores.*)).@"struct".fields).QueryExclude(Include, Exclude) {
+) makeQueries(@TypeOf(stores.*)).QueryExclude(Include, Exclude) {
     const Stores = @TypeOf(stores.*);
-    const store_fields = @typeInfo(Stores).@"struct".fields;
-    const QMod = makeQueries(store_fields);
+    const store_names = @typeInfo(Stores).@"struct".field_names;
+    const QMod = makeQueries(Stores);
     const Q = QMod.QueryExclude(Include, Exclude);
     var q: Q = undefined;
 
     inline for (Include, 0..) |C, i| {
         const fi = comptime QMod.storeFieldIndexFor(C);
-        const fname = store_fields[fi].name;
+        const fname = store_names[fi];
         const sptr = &@field(stores, fname);
         @field(q.store_ptrs, std.fmt.comptimePrint("{d}", .{i})) = sptr;
     }
     inline for (Exclude, 0..) |E, i| {
         const fi = comptime QMod.storeFieldIndexFor(E);
-        const fname = store_fields[fi].name;
+        const fname = store_names[fi];
         const sptr = &@field(stores, fname);
         @field(q.exclude_ptrs, std.fmt.comptimePrint("{d}", .{i})) = sptr;
     }
@@ -70,7 +70,7 @@ pub fn queryExclude(
     var driver_idx: usize = 0;
     inline for (Include, 0..) |C, i| {
         const fi = comptime QMod.storeFieldIndexFor(C);
-        const sptr = &@field(stores, store_fields[fi].name);
+        const sptr = &@field(stores, store_names[fi]);
         const cnt = sptr.getCount();
         if (cnt < min_count) {
             min_count = cnt;
@@ -81,7 +81,7 @@ pub fn queryExclude(
     inline for (Include, 0..) |C, i| {
         if (i == driver_idx) {
             const fi = comptime QMod.storeFieldIndexFor(C);
-            const sptr = &@field(stores, store_fields[fi].name);
+            const sptr = &@field(stores, store_names[fi]);
             q.driver_ids = sptr.entity_ids.items;
         }
     }
@@ -90,12 +90,13 @@ pub fn queryExclude(
 
 /// Returns a namespace containing Query, QueryExclude, and storeFieldIndexFor,
 /// all parameterised on the store fields of a specific World instantiation.
-pub fn makeQueries(comptime store_fields: []const std.builtin.Type.StructField) type {
+pub fn makeQueries(comptime Stores: type) type {
+    const store_types = @typeInfo(Stores).@"struct".field_types;
     return struct {
         pub inline fn storeFieldIndexFor(comptime C: type) usize {
             comptime {
-                for (store_fields, 0..) |f, j| {
-                    if (f.type == SparseSet(C) or f.type == DenseSparseSet(C)) return j;
+                for (store_types, 0..) |StoreType, j| {
+                    if (StoreType == SparseSet(C) or StoreType == DenseSparseSet(C)) return j;
                 }
                 @compileError("Component " ++ @typeName(C) ++ " not registered in Stores");
             }
@@ -112,23 +113,20 @@ pub fn makeQueries(comptime store_fields: []const std.builtin.Type.StructField) 
 
             const StorePtrs = comptime blk: {
                 var ts: [Components.len]type = undefined;
-                for (0..Components.len) |i| ts[i] = *store_fields[field_indices[i]].type;
-                break :blk std.meta.Tuple(&ts);
+                for (0..Components.len) |i| ts[i] = *store_types[field_indices[i]];
+                break :blk @Tuple(&ts);
             };
 
             const Result = blk: {
                 var names: [Components.len + 1][]const u8 = undefined;
                 var result_types: [Components.len + 1]type = undefined;
-                var result_attrs: [Components.len + 1]std.builtin.Type.StructField.Attributes = undefined;
                 names[0] = "entity";
                 result_types[0] = EntityIdType;
-                result_attrs[0] = .{};
                 inline for (Components, 0..) |C, i| {
                     names[i + 1] = std.fmt.comptimePrint("c{d}", .{i});
                     result_types[i + 1] = *C;
-                    result_attrs[i + 1] = .{};
                 }
-                break :blk @Struct(.auto, null, &names, &result_types, &result_attrs);
+                break :blk @Struct(.auto, null, &names, &result_types, &@splat(.{}));
             };
 
             return struct {
@@ -194,29 +192,26 @@ pub fn makeQueries(comptime store_fields: []const std.builtin.Type.StructField) 
 
             const IncludeStorePtrs = comptime blk: {
                 var ts: [Include.len]type = undefined;
-                for (0..Include.len) |i| ts[i] = *store_fields[include_field_indices[i]].type;
-                break :blk std.meta.Tuple(&ts);
+                for (0..Include.len) |i| ts[i] = *store_types[include_field_indices[i]];
+                break :blk @Tuple(&ts);
             };
 
             const ExcludeStorePtrs = comptime blk: {
                 var ts: [Exclude.len]type = undefined;
-                for (0..Exclude.len) |i| ts[i] = *store_fields[exclude_field_indices[i]].type;
-                break :blk std.meta.Tuple(&ts);
+                for (0..Exclude.len) |i| ts[i] = *store_types[exclude_field_indices[i]];
+                break :blk @Tuple(&ts);
             };
 
             const Result = blk: {
                 var names: [Include.len + 1][]const u8 = undefined;
                 var result_types: [Include.len + 1]type = undefined;
-                var result_attrs: [Include.len + 1]std.builtin.Type.StructField.Attributes = undefined;
                 names[0] = "entity";
                 result_types[0] = EntityIdType;
-                result_attrs[0] = .{};
                 inline for (Include, 0..) |C, i| {
                     names[i + 1] = std.fmt.comptimePrint("c{d}", .{i});
                     result_types[i + 1] = *C;
-                    result_attrs[i + 1] = .{};
                 }
-                break :blk @Struct(.auto, null, &names, &result_types, &result_attrs);
+                break :blk @Struct(.auto, null, &names, &result_types, &@splat(.{}));
             };
 
             return struct {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const EntityIdType = @import("../entity/constants.zig").EntityIdType;
 const SparseSet = @import("../store/sparse_set.zig").SparseSet;
 const GroupHook = @import("../store/sparse_set.zig").GroupHook;
@@ -31,9 +32,10 @@ fn extractFieldNames(comptime field_tuple: anytype) []const []const u8 {
     if (info != .@"struct" or !info.@"struct".is_tuple) {
         @compileError("FullOwning expects a tuple of enum literals, e.g. .{ .pos, .vel }");
     }
-    var names: [info.@"struct".fields.len][]const u8 = undefined;
-    inline for (info.@"struct".fields, 0..) |f, i| {
-        const val = @field(field_tuple, f.name);
+    const fnames = info.@"struct".field_names;
+    var names: [fnames.len][]const u8 = undefined;
+    inline for (fnames, 0..) |fname, i| {
+        const val = @field(field_tuple, fname);
         names[i] = @tagName(val);
     }
     // Dedup check within one group
@@ -60,30 +62,28 @@ pub fn validateGroupsMessage(comptime Stores: type, comptime Groups: type) ?[]co
 
     // Collect owned field → group name for exclusivity.
     // Max: number of Stores fields.
-    const store_fields = @typeInfo(Stores).@"struct".fields;
-    const max_owned = store_fields.len;
+    const max_owned = @typeInfo(Stores).@"struct".field_names.len;
     var owned_names: [max_owned][]const u8 = undefined;
     var owned_by: [max_owned][]const u8 = undefined;
     var owned_count: usize = 0;
 
-    inline for (g_info.@"struct".fields) |gfield| {
-        const GType = gfield.type;
+    inline for (g_info.@"struct".field_names, g_info.@"struct".field_types) |gname, GType| {
         if (!@hasDecl(GType, "is_full_owning_group") or !@hasDecl(GType, "owned_fields")) {
-            return "Groups field '" ++ gfield.name ++ "' must be FullOwning(...)";
+            return "Groups field '" ++ gname ++ "' must be FullOwning(...)";
         }
         const owned = GType.owned_fields;
         if (owned.len < 2) {
-            return "FullOwning group '" ++ gfield.name ++ "' requires at least 2 fields";
+            return "FullOwning group '" ++ gname ++ "' requires at least 2 fields";
         }
         inline for (owned) |fname| {
             // Exists on Stores?
             if (!@hasField(Stores, fname)) {
-                return "Group '" ++ gfield.name ++ "' owns unknown Stores field '" ++ fname ++ "'";
+                return "Group '" ++ gname ++ "' owns unknown Stores field '" ++ fname ++ "'";
             }
             // Must be SparseSet(T)
             const StoreType = @FieldType(Stores, fname);
             if (!isSparseSetType(StoreType)) {
-                return "Group '" ++ gfield.name ++ "' field '" ++ fname ++ "' must be SparseSet(T)";
+                return "Group '" ++ gname ++ "' field '" ++ fname ++ "' must be SparseSet(T)";
             }
             // Exclusive ownership
             var dup = false;
@@ -101,7 +101,7 @@ pub fn validateGroupsMessage(comptime Stores: type, comptime Groups: type) ?[]co
                 return "internal: owned field count exceeds Stores fields";
             }
             owned_names[owned_count] = fname;
-            owned_by[owned_count] = gfield.name;
+            owned_by[owned_count] = gname;
             owned_count += 1;
         }
     }
@@ -130,9 +130,9 @@ fn isSparseSetType(comptime StoreType: type) bool {
 
 /// Index of the declared Groups field named `name`, or null.
 pub fn findGroupIndexByName(comptime Groups: type, comptime name: []const u8) ?usize {
-    const g_fields = @typeInfo(Groups).@"struct".fields;
-    inline for (g_fields, 0..) |gfield, i| {
-        if (comptime std.mem.eql(u8, gfield.name, name)) return i;
+    const g_names = @typeInfo(Groups).@"struct".field_names;
+    inline for (g_names, 0..) |gname, i| {
+        if (comptime std.mem.eql(u8, gname, name)) return i;
     }
     return null;
 }
@@ -174,16 +174,13 @@ pub fn FullOwningGroup(comptime Stores: type, comptime Groups: type, comptime gr
         const n_fields = names.len + 1;
         var field_names: [n_fields][]const u8 = undefined;
         var field_types: [n_fields]type = undefined;
-        var field_attrs: [n_fields]std.builtin.Type.StructField.Attributes = undefined;
         field_names[0] = "entities";
         field_types[0] = []EntityIdType;
-        field_attrs[0] = .{};
         for (names, 0..) |fname, i| {
             field_names[i + 1] = fname;
             field_types[i + 1] = []@FieldType(Stores, fname).Elem;
-            field_attrs[i + 1] = .{};
         }
-        break :blk @Struct(.auto, null, &field_names, &field_types, &field_attrs);
+        break :blk @Struct(.auto, null, &field_names, &field_types, &@splat(.{}));
     };
 
     return struct {
@@ -220,8 +217,8 @@ pub fn FullOwningGroup(comptime Stores: type, comptime Groups: type, comptime gr
 // ---------------------------------------------------------------------------
 
 pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
-    const g_fields = @typeInfo(Groups).@"struct".fields;
-    const num_groups = g_fields.len;
+    const g_info = @typeInfo(Groups).@"struct";
+    const num_groups = g_info.field_names.len;
 
     if (num_groups == 0) {
         return struct {
@@ -244,12 +241,12 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
     return struct {
         const Self = @This();
 
-        sizes: [num_groups]usize = .{0} ** num_groups,
+        sizes: [num_groups]usize = @splat(0),
         stores: *Stores = undefined,
 
         pub fn wireHooks(self: *Self) void {
-            inline for (g_fields, 0..) |gfield, gi| {
-                const owned = gfield.type.owned_fields;
+            inline for (g_info.field_types, 0..) |GType, gi| {
+                const owned = GType.owned_fields;
                 inline for (owned, 0..) |fname, fi| {
                     const field_id: u32 = @intCast(gi * 64 + fi); // unique enough
                     const store = &@field(self.stores.*, fname);
@@ -268,7 +265,7 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
         }
 
         pub fn clearGroupByIndex(self: *Self, comptime group_idx: usize) void {
-            const owned = g_fields[group_idx].type.owned_fields;
+            const owned = g_info.field_types[group_idx].owned_fields;
             inline for (owned) |fname| {
                 @field(self.stores.*, fname).clearUnchecked();
             }
@@ -307,7 +304,7 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             comptime field_name: []const u8,
             entity_id: EntityIdType,
         ) void {
-            const owned = g_fields[group_idx].type.owned_fields;
+            const owned = g_info.field_types[group_idx].owned_fields;
             const size = self.sizes[group_idx];
 
             const primary = &@field(self.stores.*, field_name);
@@ -328,7 +325,7 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             }
             self.sizes[group_idx] = size + 1;
 
-            if (std.debug.runtime_safety) {
+            if (builtin.mode.runtimeSafety()) {
                 self.debugAssertMember(group_idx, entity_id);
             }
         }
@@ -339,7 +336,7 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             comptime field_name: []const u8,
             entity_id: EntityIdType,
         ) void {
-            const owned = g_fields[group_idx].type.owned_fields;
+            const owned = g_info.field_types[group_idx].owned_fields;
             const size = self.sizes[group_idx];
             if (size == 0) return;
 
@@ -347,7 +344,7 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
             const idx = primary.indexOf(entity_id) orelse return;
             if (idx >= size) return; // not a member of the packed prefix
 
-            if (std.debug.runtime_safety) {
+            if (builtin.mode.runtimeSafety()) {
                 self.debugAssertMember(group_idx, entity_id);
             }
 
@@ -362,7 +359,7 @@ pub fn GroupRuntime(comptime Stores: type, comptime Groups: type) type {
         }
 
         fn debugAssertMember(self: *Self, comptime group_idx: usize, entity_id: EntityIdType) void {
-            const owned = g_fields[group_idx].type.owned_fields;
+            const owned = g_info.field_types[group_idx].owned_fields;
             const size = self.sizes[group_idx];
             var first_idx: ?usize = null;
             inline for (owned) |fname| {
