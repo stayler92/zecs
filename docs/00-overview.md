@@ -1,6 +1,6 @@
 # Overview
 
-As-is description of **zecs 0.1.3**, grounded in `src/` and `build.zig`.
+As-is description of **zecs 0.2.0**, grounded in `src/` and `build.zig`.
 These docs describe what the code does today, not design aspirations.
 
 ## Layout
@@ -56,7 +56,7 @@ The World does not own input, platform resources, or a scene stack. It does own 
 | [04-commands](04-commands.md) | Tick-scoped command queues |
 | [05-groups](05-groups.md) | Full-owning groups |
 | [appendix-store-backends](appendix-store-backends.md) | Live vs available store types |
-| [roadmap](roadmap.md) | Scene / Platform 0.2 |
+| [roadmap](roadmap.md) | Scene / Platform (planned) |
 
 ## Reading order
 
