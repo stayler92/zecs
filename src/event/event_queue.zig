@@ -11,6 +11,7 @@ const std = @import("std");
 pub fn EventQueue(comptime T: type) type {
     return struct {
         const Self = @This();
+        pub const is_event_queue = true;
         pub const Elem = T;
 
         list: std.ArrayList(T),

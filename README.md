@@ -113,7 +113,7 @@ zig build example
 
 | Piece | Role |
 |-------|------|
-| `World(Config)` / `Empty` | Pure-data unpinned world owning entity registry, uniform stores, and `FullOwning` group state |
+| `World(Config)` / `Empty` | Pure-data unpinned world owning entity registry, uniform stores, `FullOwning` group state, and bulk resets (`clearEntities`, `clearEventQueues`) |
 | `EntityRef` / `EntityReserver` | Even/odd generational handles (`isAlive`, `deref`, `ref`) + lock-free atomic reservation for parallel spawns |
 | `SparseSet(T)` | Unmanaged paged sparse set (O(1) non-hashing lookup, lazy pages, SoA dense slices, zero-byte ZST tags, strong OOM safety) |
 | `Singleton(T)` | Value-carrying global resource (`Singleton(?T)` for optional) with comptime `init` / `deinit` |
@@ -130,7 +130,7 @@ zig build example
 
 - **Pure data `World`**: `World.init(allocator)` returns by value with zero self-referential pointers; compose multiple independent `Schedule`s (fixed sim, frame update, strictly read-only `*const World` render) over one `World`.
 - **Direct slice iteration (no `Query` DSL)**: Systems declare `Read`/`Write` and `Group` parameters directly and iterate slices with plain Zig `for` loops (zero extra scheduling overhead, named variables, natural early-outs and optional lookups).
-- **Safe parallel scheduling by construction**: `Write(T)` permits value mutation only; structural edits go through per-system `*Commands(SubsetStores)` (or exclusive `*World` barriers) and flush in deterministic system declaration order at each stage boundary.
+- **Safe parallel scheduling by construction**: `Write(T)` permits value mutation only; structural edits go through per-system `*Commands(SubsetStores)` (or exclusive `*World` barriers) and flush in deterministic system declaration order at each stage boundary. Note that while command flush and event merge order are strictly declaration-ordered, numeric `EntityRef` IDs reserved concurrently via `Commands.spawn()` across parallel systems under `runMultiThreaded` reflect thread arrival order at the shared lock-free `EntityReserver`.
 - **Platform-agnostic core**: Input devices, rendering, audio, and windowing stay in the caller's platform layer and communicate via `RunCtx` and `EventQueue(T)`.
 
 ## Specifications & Backlog

@@ -381,6 +381,15 @@ fn recordStoreAccess(
     return null;
 }
 
+/// Conservative comptime eval branch quota scaled for a stage of `num_systems`
+/// systems over `num_stores` stores.
+pub fn stageBranchQuota(comptime num_systems: usize, comptime num_stores: usize) u32 {
+    const n: u64 = num_systems + 1;
+    const m: u64 = num_stores + 4;
+    const budget: u64 = 10_000 + n * m * 64 + n * n * m * 8 + n * n * n * 4;
+    return @intCast(@min(budget, std.math.maxInt(u32)));
+}
+
 /// Returns an error diagnostic message if any system in `Systems` fails comptime
 /// validation against `(World, RunCtx)`, else `null`.
 pub fn validateStageMessage(
@@ -392,6 +401,8 @@ pub fn validateStageMessage(
     if (sys_types.len > std.math.maxInt(u16)) {
         return "Stage supports at most 65535 systems";
     }
+    const M = @typeInfo(World.StoresType).@"struct".field_names.len;
+    @setEvalBranchQuota(stageBranchQuota(sys_types.len, M));
     for (sys_types) |S| {
         switch (analyzeSystem(World, RunCtx, S)) {
             .ok => {},
@@ -408,15 +419,15 @@ pub fn ConflictGraph(
     comptime RunCtx: type,
     comptime Systems: anytype,
 ) type {
-    if (comptime validateStageMessage(World, RunCtx, Systems)) |msg| {
-        @compileError(msg);
-    }
-
     const sys_types = comptime normalizeSystemTypes(Systems);
     const N = sys_types.len;
+    if (N > std.math.maxInt(u16)) {
+        @compileError("Stage supports at most 65535 systems");
+    }
     const M = @typeInfo(World.StoresType).@"struct".field_names.len;
 
     const computed = comptime blk: {
+        @setEvalBranchQuota(stageBranchQuota(N, M));
         var metas: [N]SystemMeta = undefined;
         var reads: [N][M]bool = undefined;
         var writes: [N][M]bool = undefined;
@@ -429,7 +440,10 @@ pub fn ConflictGraph(
         var any_ev_writer = false;
 
         for (sys_types, 0..) |S, i| {
-            const out = analyzeSystem(World, RunCtx, S).ok;
+            const out = switch (analyzeSystem(World, RunCtx, S)) {
+                .ok => |o| o,
+                .err => |msg| @compileError(msg),
+            };
             metas[i] = out.meta;
             reads[i] = out.reads;
             writes[i] = out.writes;
@@ -583,6 +597,8 @@ pub fn ConflictGraph(
         pub fn formatPlan() []const u8 {
             return comptime blk: {
                 if (N == 0) break :blk "(empty stage)\n";
+                const n64: u64 = N + 1;
+                @setEvalBranchQuota(@intCast(@min(@as(u64, 10_000) + n64 * (n64 + 1) * 2000, std.math.maxInt(u32))));
                 var out: []const u8 = "";
                 for (0..N) |i| {
                     const aff_str = if (affinities[i] == .main_thread) "main" else "any";

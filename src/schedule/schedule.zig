@@ -148,17 +148,16 @@ fn SystemStorage(comptime meta: cg.SystemMeta) type {
         pub fn init(allocator: std.mem.Allocator) anyerror!Self {
             var buffers: Buffers = undefined;
             inline for (meta.params, 0..) |p, pi| {
-                const slot = std.fmt.comptimePrint("{d}", .{pi});
                 switch (p.kind) {
                     .commands => {
                         const CmdsType = @typeInfo(p.param_type).pointer.child;
-                        @field(buffers, slot) = CmdsType.init(allocator, null);
+                        buffers[pi] = CmdsType.init(allocator, null);
                     },
                     .event_writer => {
-                        @field(buffers, slot) = .empty;
+                        buffers[pi] = .empty;
                     },
                     else => {
-                        @field(buffers, slot) = {};
+                        buffers[pi] = {};
                     },
                 }
             }
@@ -172,9 +171,8 @@ fn SystemStorage(comptime meta: cg.SystemMeta) type {
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             deinitSystemInstance(System, &self.sys, allocator);
             inline for (meta.params, 0..) |p, pi| {
-                const slot = std.fmt.comptimePrint("{d}", .{pi});
                 switch (p.kind) {
-                    .commands, .event_writer => @field(self.buffers, slot).deinit(allocator),
+                    .commands, .event_writer => self.buffers[pi].deinit(allocator),
                     else => {},
                 }
             }
@@ -182,9 +180,8 @@ fn SystemStorage(comptime meta: cg.SystemMeta) type {
 
         pub fn clearStagingBuffers(self: *Self) void {
             inline for (meta.params, 0..) |p, pi| {
-                const slot = std.fmt.comptimePrint("{d}", .{pi});
                 switch (p.kind) {
-                    .commands, .event_writer => @field(self.buffers, slot).clearRetainingCapacity(),
+                    .commands, .event_writer => self.buffers[pi].clearRetainingCapacity(),
                     else => {},
                 }
             }
@@ -212,13 +209,13 @@ fn StageStorage(comptime Graph: type) type {
             errdefer {
                 inline for (0..N) |i| {
                     if (i < initialized) {
-                        @field(result.systems, std.fmt.comptimePrint("{d}", .{i})).deinit(allocator);
+                        result.systems[i].deinit(allocator);
                     }
                 }
             }
             inline for (0..N) |i| {
                 const SysStore = SystemStorage(Graph.system_meta[i]);
-                @field(result.systems, std.fmt.comptimePrint("{d}", .{i})) = try SysStore.init(allocator);
+                result.systems[i] = try SysStore.init(allocator);
                 initialized += 1;
             }
             return result;
@@ -226,13 +223,13 @@ fn StageStorage(comptime Graph: type) type {
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             inline for (0..N) |i| {
-                @field(self.systems, std.fmt.comptimePrint("{d}", .{i})).deinit(allocator);
+                self.systems[i].deinit(allocator);
             }
         }
 
         pub fn clearAllStagingBuffers(self: *Self) void {
             inline for (0..N) |i| {
-                @field(self.systems, std.fmt.comptimePrint("{d}", .{i})).clearStagingBuffers();
+                self.systems[i].clearStagingBuffers();
             }
         }
     };
@@ -262,6 +259,13 @@ fn hasCommandsInRange(comptime Graph: type, comptime start_idx: usize, comptime 
 /// legal concurrency, and after each stage a deterministic sync point commits
 /// atomic entity reservations, flushes per-system `Commands` in declaration
 /// order, and merges per-system `EventWriter` buffers in declaration order.
+///
+/// Note on entity ID ordering: command flush order and event merge order are
+/// strictly deterministic in system declaration order, whereas `EntityRef` IDs
+/// reserved concurrently via `Commands.spawn()` across parallel systems under
+/// `runMultiThreaded` reflect thread arrival order at the shared lock-free
+/// `EntityReserver`. Place spawning systems in separate stages (or run
+/// single-threaded) when bit-identical numeric entity IDs are required.
 pub fn Schedule(
     comptime World: type,
     comptime RunCtx: type,
@@ -272,6 +276,11 @@ pub fn Schedule(
     const store_names = @typeInfo(World.StoresType).@"struct".field_names;
 
     const graphs = comptime blk: {
+        var total_quota: u64 = 10_000 + @as(u64, num_stages + 1) * @as(u64, store_names.len + 1) * 500;
+        for (stage_types) |ST| {
+            total_quota += cg.stageBranchQuota(ST.system_types.len, store_names.len);
+        }
+        @setEvalBranchQuota(@intCast(@min(total_quota, std.math.maxInt(u32))));
         var gs: [num_stages]type = undefined;
         for (stage_types, 0..) |ST, s| {
             gs[s] = cg.ConflictGraph(World, RunCtx, ST.system_types);
@@ -320,6 +329,12 @@ pub fn Schedule(
         pub fn formatPlan() []const u8 {
             return comptime blk: {
                 if (num_stages == 0) break :blk "(empty schedule)\n";
+                var total_quota: u64 = 10_000;
+                for (graphs) |G| {
+                    const n64: u64 = G.system_count + 1;
+                    total_quota += n64 * (n64 + 1) * 2000;
+                }
+                @setEvalBranchQuota(@intCast(@min(total_quota, std.math.maxInt(u32))));
                 var out: []const u8 = "";
                 for (0..num_stages) |s| {
                     out = out ++ "Stage '" ++ stage_types[s].stage_name ++ "':\n";
@@ -336,13 +351,13 @@ pub fn Schedule(
             errdefer {
                 inline for (0..num_stages) |s| {
                     if (s < initialized) {
-                        @field(stage_storage, std.fmt.comptimePrint("{d}", .{s})).deinit(allocator);
+                        stage_storage[s].deinit(allocator);
                     }
                 }
             }
             inline for (0..num_stages) |s| {
                 const SStore = StageStorage(graphs[s]);
-                @field(stage_storage, std.fmt.comptimePrint("{d}", .{s})) = try SStore.init(allocator);
+                stage_storage[s] = try SStore.init(allocator);
                 initialized += 1;
             }
             return .{
@@ -354,7 +369,7 @@ pub fn Schedule(
         /// Release all stateful system resources and per-system staging buffers.
         pub fn deinit(self: *Self) void {
             inline for (0..num_stages) |s| {
-                @field(self.stages, std.fmt.comptimePrint("{d}", .{s})).deinit(self.allocator);
+                self.stages[s].deinit(self.allocator);
             }
         }
 
@@ -368,6 +383,11 @@ pub fn Schedule(
 
         /// Execute every stage sequentially, dispatching each stage's comptime
         /// `ConflictGraph` concurrently over `io` via `TaskDagRunner`.
+        ///
+        /// Inter-stage `Commands` flushes and `EventWriter` merges run in strict
+        /// system declaration order. When multiple non-conflicting systems in the
+        /// same stage call `Commands.spawn()` concurrently, each receives a unique
+        /// valid `EntityRef`, but the numeric IDs depend on thread arrival order.
         pub fn runMultiThreaded(self: *Self, world: WorldPtr, ctx: RunCtx, io: std.Io) anyerror!void {
             inline for (0..num_stages) |s| {
                 try self.runStage(s, world, ctx, io);
@@ -385,7 +405,7 @@ pub fn Schedule(
             if (comptime Graph.system_count == 0) return;
 
             const SStore = StageStorage(Graph);
-            const stage_store: *SStore = &@field(self.stages, std.fmt.comptimePrint("{d}", .{s}));
+            const stage_store: *SStore = &self.stages[s];
 
             const StageEnv = struct {
                 world: WorldPtr,
@@ -404,10 +424,10 @@ pub fn Schedule(
                         inline for (start_idx..end_idx) |i| {
                             const meta = Graph.system_meta[i];
                             if (comptime meta.uses_commands) {
-                                const sys_store = &@field(st.systems, std.fmt.comptimePrint("{d}", .{i}));
+                                const sys_store = &st.systems[i];
                                 inline for (meta.params, 0..) |p, pi| {
                                     if (comptime p.kind == .commands) {
-                                        @field(sys_store.buffers, std.fmt.comptimePrint("{d}", .{pi})).bindReserver(r);
+                                        sys_store.buffers[pi].bindReserver(r);
                                     }
                                 }
                             }
@@ -418,7 +438,7 @@ pub fn Schedule(
                 fn dispatch(comptime i: usize, env: *@This()) anyerror!void {
                     const meta = Graph.system_meta[i];
                     const System = meta.system_type;
-                    const sys_store = &@field(env.stage_store.systems, std.fmt.comptimePrint("{d}", .{i}));
+                    const sys_store = &env.stage_store.systems[i];
 
                     // Exclusive *World system is a full barrier; commit any earlier
                     // reservations in this stage so createEntity/destroyEntity work safely.
@@ -428,41 +448,40 @@ pub fn Schedule(
 
                     var args: std.meta.ArgsTuple(@TypeOf(System.run)) = undefined;
                     inline for (meta.params, 0..) |p, pi| {
-                        const arg_slot = std.fmt.comptimePrint("{d}", .{pi});
                         switch (p.kind) {
-                            .self_mut => @field(args, arg_slot) = &sys_store.sys,
-                            .self_const => @field(args, arg_slot) = &sys_store.sys,
-                            .run_ctx => @field(args, arg_slot) = env.ctx,
-                            .world_exclusive => @field(args, arg_slot) = env.world,
-                            .commands => @field(args, arg_slot) = &@field(sys_store.buffers, arg_slot),
+                            .self_mut => args[pi] = &sys_store.sys,
+                            .self_const => args[pi] = &sys_store.sys,
+                            .run_ctx => args[pi] = env.ctx,
+                            .world_exclusive => args[pi] = env.world,
+                            .commands => args[pi] = &sys_store.buffers[pi],
                             .read_store => {
                                 const sname = store_names[p.store_idx];
-                                @field(args, arg_slot) = p.param_type.init(&@field(env.world.stores, sname));
+                                args[pi] = p.param_type.init(&@field(env.world.stores, sname));
                             },
                             .write_store => {
                                 const sname = store_names[p.store_idx];
-                                @field(args, arg_slot) = p.param_type.init(&@field(env.world.stores, sname));
+                                args[pi] = p.param_type.init(&@field(env.world.stores, sname));
                             },
                             .read_singleton => {
                                 const sname = store_names[p.store_idx];
-                                @field(args, arg_slot) = p.param_type.init(&@field(env.world.stores, sname));
+                                args[pi] = p.param_type.init(&@field(env.world.stores, sname));
                             },
                             .write_singleton => {
                                 const sname = store_names[p.store_idx];
-                                @field(args, arg_slot) = p.param_type.init(&@field(env.world.stores, sname));
+                                args[pi] = p.param_type.init(&@field(env.world.stores, sname));
                             },
                             .entities => {
-                                @field(args, arg_slot) = access.Entities.init(env.world.generations.items);
+                                args[pi] = access.Entities.init(env.world.generations.items);
                             },
                             .group => {
-                                @field(args, arg_slot) = p.param_type.fromWorld(env.world);
+                                args[pi] = p.param_type.fromWorld(env.world);
                             },
                             .event_reader => {
                                 const sname = store_names[p.store_idx];
-                                @field(args, arg_slot) = p.param_type.init(@field(env.world.stores, sname).get());
+                                args[pi] = p.param_type.init(@field(env.world.stores, sname).get());
                             },
                             .event_writer => {
-                                @field(args, arg_slot) = p.param_type.init(&@field(sys_store.buffers, arg_slot), env.allocator);
+                                args[pi] = p.param_type.init(&sys_store.buffers[pi], env.allocator);
                             },
                         }
                     }
@@ -513,13 +532,12 @@ pub fn Schedule(
                 inline for (0..Graph.system_count) |i| {
                     const meta = Graph.system_meta[i];
                     if (comptime meta.uses_commands or meta.uses_event_writer) {
-                        const sys_store = &@field(stage_store.systems, std.fmt.comptimePrint("{d}", .{i}));
+                        const sys_store = &stage_store.systems[i];
                         inline for (meta.params, 0..) |p, pi| {
-                            const slot = std.fmt.comptimePrint("{d}", .{pi});
                             if (comptime p.kind == .commands) {
-                                try world.flushCommands(&@field(sys_store.buffers, slot));
+                                try world.flushCommands(&sys_store.buffers[pi]);
                             } else if (comptime p.kind == .event_writer) {
-                                const staging = &@field(sys_store.buffers, slot);
+                                const staging = &sys_store.buffers[pi];
                                 if (!staging.isEmpty()) {
                                     const target_name = store_names[p.store_idx];
                                     try @field(world.stores, target_name).getMut().appendSlice(world.allocator, staging.items());
@@ -1036,5 +1054,216 @@ test "Schedule - Entities view enables DeathSystem, safe Target deref across rec
         const const_world: *const CombatWorld = &world;
         try render_sched.runSingleThreaded(const_world, .{ .alive_targets = &alive_targets });
         try testing.expectEqual(@as(usize, 1), alive_targets);
+    }
+}
+
+test "Schedule - 6-stage 16-store 12-system schedule compiles and runs without caller @setEvalBranchQuota" {
+    const PrevPos = struct { x: f32, y: f32 };
+    const Paddle = struct { side: u8 };
+    const Ball = struct { speed: f32 };
+    const Spark = struct { ttl: f32 };
+    const Trail = struct { alpha: f32 };
+    const TagA = struct {};
+    const TagB = struct {};
+    const TagC = struct {};
+    const MatchState = struct { ticks: u32 = 0, hits: u32 = 0, goals: u32 = 0 };
+    const InputBuf = struct { dy: f32 = 0 };
+    const HitEvent = struct { x: f32 };
+    const BounceEvent = struct { y: f32 };
+    const GoalEvent = struct { side: u8 };
+
+    const LargeStores = struct {
+        pos: SparseSet(Pos),
+        vel: SparseSet(Vel),
+        prev_pos: SparseSet(PrevPos),
+        paddle: SparseSet(Paddle),
+        ball: SparseSet(Ball),
+        spark: SparseSet(Spark),
+        trail: SparseSet(Trail),
+        health: SparseSet(Health),
+        tag_a: SparseSet(TagA),
+        tag_b: SparseSet(TagB),
+        tag_c: SparseSet(TagC),
+        match_state: Singleton(MatchState),
+        input: Singleton(InputBuf),
+        hit_events: Singleton(EventQueue(HitEvent)),
+        bounce_events: Singleton(EventQueue(BounceEvent)),
+        goal_events: Singleton(EventQueue(GoalEvent)),
+    };
+    const LargeGroups = struct {
+        movers: FullOwning(.{ .pos, .vel }),
+    };
+    const LargeWorld = world_mod.World(.{ .stores = LargeStores, .groups = LargeGroups });
+    const SparkCmdStores = struct {
+        pos: SparseSet(Pos),
+        vel: SparseSet(Vel),
+        spark: SparseSet(Spark),
+    };
+
+    const ClearEventsSys = struct {
+        pub fn run(
+            hits: access.WriteSingleton(EventQueue(HitEvent)),
+            bounces: access.WriteSingleton(EventQueue(BounceEvent)),
+            goals: access.WriteSingleton(EventQueue(GoalEvent)),
+        ) void {
+            hits.getMut().clearRetainingCapacity();
+            bounces.getMut().clearRetainingCapacity();
+            goals.getMut().clearRetainingCapacity();
+        }
+    };
+    const SnapshotPrevSys = struct {
+        pub fn run(pos: access.Read(Pos), prev: access.Write(PrevPos)) void {
+            for (pos.entities(), pos.values()) |eid, p| {
+                if (prev.getMut(eid)) |pp| {
+                    pp.* = .{ .x = p.x, .y = p.y };
+                }
+            }
+        }
+    };
+    const TickCounterSys = struct {
+        pub fn run(state: access.WriteSingleton(MatchState)) void {
+            state.getMut().ticks += 1;
+        }
+    };
+    const InputMoveSys = struct {
+        pub fn run(
+            ctx: SimCtx,
+            input: access.ReadSingleton(InputBuf),
+            paddles: access.Read(Paddle),
+            pos: access.Write(Pos),
+        ) void {
+            for (paddles.entities()) |eid| {
+                if (pos.getMut(eid)) |p| p.y += input.get().dy * ctx.dt;
+            }
+        }
+    };
+    const IntegrateSys = struct {
+        pub fn run(
+            ctx: SimCtx,
+            movers: access.Group(.movers, .{ .pos = access.Write(Pos), .vel = access.Read(Vel) }),
+        ) void {
+            const g = movers.slice();
+            for (g.pos, g.vel) |*p, v| {
+                p.x += v.dx * ctx.dt;
+                p.y += v.dy * ctx.dt;
+            }
+        }
+    };
+    const PaddleCollideSys = struct {
+        pub fn run(
+            balls: access.Read(Ball),
+            pos: access.Read(Pos),
+            hits: access.EventWriter(HitEvent),
+        ) !void {
+            for (balls.entities()) |eid| {
+                if (pos.get(eid)) |p| try hits.push(.{ .x = p.x });
+            }
+        }
+    };
+    const WallCollideSys = struct {
+        pub fn run(
+            balls: access.Read(Ball),
+            pos: access.Read(Pos),
+            bounces: access.EventWriter(BounceEvent),
+        ) !void {
+            for (balls.entities()) |eid| {
+                if (pos.get(eid)) |p| try bounces.push(.{ .y = p.y });
+            }
+        }
+    };
+    const GoalDetectSys = struct {
+        pub fn run(
+            balls: access.Read(Ball),
+            goals: access.EventWriter(GoalEvent),
+        ) !void {
+            if (balls.count() > 0) try goals.push(.{ .side = 1 });
+        }
+    };
+    const HitFxSys = struct {
+        pub fn run(
+            hits: access.EventReader(HitEvent),
+            cmds: *Commands(SparkCmdStores),
+        ) !void {
+            for (hits.items()) |ev| {
+                const e = try cmds.spawn();
+                try cmds.add(e, .pos, .{ .x = ev.x, .y = 0 });
+                try cmds.add(e, .vel, .{ .dx = 1, .dy = 1 });
+                try cmds.add(e, .spark, .{ .ttl = 0.5 });
+            }
+        }
+    };
+    const ScoreSys = struct {
+        pub fn run(
+            hits: access.EventReader(HitEvent),
+            goals: access.EventReader(GoalEvent),
+            state: access.WriteSingleton(MatchState),
+        ) void {
+            state.getMut().hits += @intCast(hits.len());
+            state.getMut().goals += @intCast(goals.len());
+        }
+    };
+    const SparkAgeSys = struct {
+        pub fn run(
+            ctx: SimCtx,
+            entities: access.Entities,
+            sparks: access.Write(Spark),
+            cmds: *Commands(world_mod.Empty),
+        ) !void {
+            for (sparks.entities(), sparks.valuesMut()) |eid, *sp| {
+                sp.ttl -= ctx.dt;
+                if (sp.ttl <= 0) {
+                    if (entities.ref(eid)) |r| try cmds.destroy(r);
+                }
+            }
+        }
+    };
+    const TrailFadeSys = struct {
+        pub fn run(ctx: SimCtx, trails: access.Write(Trail)) void {
+            for (trails.valuesMut()) |*tr| tr.alpha -= ctx.dt;
+        }
+    };
+
+    // Explicitly NO caller @setEvalBranchQuota wrapper around Schedule, init, or formatPlan!
+    const LargeSchedule = Schedule(LargeWorld, SimCtx, .{
+        stage(.prepare, .{ ClearEventsSys, SnapshotPrevSys, TickCounterSys }),
+        stage(.input, .{InputMoveSys}),
+        stage(.integrate, .{IntegrateSys}),
+        stage(.collide, .{ PaddleCollideSys, WallCollideSys, GoalDetectSys }),
+        stage(.react, .{ HitFxSys, ScoreSys }),
+        stage(.cleanup, .{ SparkAgeSys, TrailFadeSys }),
+    });
+
+    const plan = comptime LargeSchedule.formatPlan();
+    try testing.expect(std.mem.indexOf(u8, plan, "Stage 'prepare'") != null);
+    try testing.expect(std.mem.indexOf(u8, plan, "Stage 'cleanup'") != null);
+    try testing.expectEqual(@as(usize, 6), LargeSchedule.stage_count);
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .limited(4) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    for ([_]?std.Io{ null, io }) |maybe_io| {
+        var world = LargeWorld.init(testing.allocator);
+        defer world.deinit();
+        var sched = try LargeSchedule.init(testing.allocator);
+        defer sched.deinit();
+
+        const b = try world.createEntity();
+        try world.addComponent(b, .pos, .{ .x = 1, .y = 2 });
+        try world.addComponent(b, .vel, .{ .dx = 2, .dy = 0 });
+        try world.addComponent(b, .ball, .{ .speed = 2 });
+
+        if (maybe_io) |run_io| {
+            try sched.runMultiThreaded(&world, .{ .dt = 0.5 }, run_io);
+        } else {
+            try sched.runSingleThreaded(&world, .{ .dt = 0.5 });
+        }
+
+        try testing.expectEqual(@as(u32, 1), world.stores.match_state.get().ticks);
+        try testing.expectEqual(@as(u32, 1), world.stores.match_state.get().hits);
+        try testing.expectEqual(@as(u32, 1), world.stores.match_state.get().goals);
+        // HitFxSys spawned 1 spark with ttl 0.5; SparkAgeSys aged it by 0.5 and destroyed it in .cleanup
+        try testing.expectEqual(@as(usize, 0), world.stores.spark.count());
+        try testing.expectEqual(@as(usize, 1), world.groupView(.movers).size());
     }
 }

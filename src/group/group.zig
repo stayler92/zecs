@@ -61,6 +61,7 @@ pub fn validateGroupsMessage(comptime Stores: type, comptime Groups: type) ?[]co
     if (g_info != .@"struct") return "Groups must be a struct";
 
     const max_owned = @typeInfo(Stores).@"struct".field_names.len;
+    @setEvalBranchQuota(@intCast(@min(@as(u64, 10_000) + @as(u64, max_owned + 1) * @as(u64, max_owned + 1) * 32, std.math.maxInt(u32))));
     var owned_names: [max_owned][]const u8 = undefined;
     var owned_by: [max_owned][]const u8 = undefined;
     var owned_count: usize = 0;
@@ -268,6 +269,11 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
                 _ = stores;
             }
 
+            pub fn resetAll(self: *Self, stores: *const Stores) void {
+                _ = self;
+                _ = stores;
+            }
+
             pub fn hasGroupDrift(self: *const Self, stores: *const Stores, comptime _: usize) bool {
                 _ = self;
                 _ = stores;
@@ -435,6 +441,15 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
         pub fn syncAll(self: *Self, stores: *Stores) void {
             inline for (0..num_groups) |gi| {
                 self.syncGroup(stores, gi);
+            }
+        }
+
+        /// Reset all group sizes to 0 and synchronize stored structural versions
+        /// after all entity stores have been cleared (e.g. `World.clearEntities`).
+        pub fn resetAll(self: *Self, stores: *const Stores) void {
+            inline for (0..num_groups) |gi| {
+                self.sizes[gi] = 0;
+                self.recordGroupVersions(stores, gi);
             }
         }
 
