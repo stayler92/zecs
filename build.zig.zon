@@ -1,6 +1,6 @@
 .{
     .name = .zecs,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0xec068ecd04e600be,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
@@ -11,6 +11,5 @@
         "LICENSE",
         "README.md",
         "CHANGELOG.md",
-        "CONTEXT.md",
     },
 }
