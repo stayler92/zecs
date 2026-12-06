@@ -17,7 +17,7 @@ jobs:
       - name: Format check
         run: zig fmt --check .
 
-  test:
+  matrix:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -38,3 +38,15 @@ jobs:
       - name: Unit tests (ReleaseFast, logging enabled)
         if: matrix.optimize == 'ReleaseFast'
         run: zig build test -Doptimize=ReleaseFast -Denable_logging=true
+
+  test:
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [format, matrix]
+    steps:
+      - name: Verify all CI jobs passed
+        run: |
+          if [ "${{ needs.format.result }}" != "success" ] || [ "${{ needs.matrix.result }}" != "success" ]; then
+            echo "CI failed: format=${{ needs.format.result }}, matrix=${{ needs.matrix.result }}" >&2
+            exit 1
+          fi
