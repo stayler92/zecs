@@ -30,10 +30,6 @@ pub const FixedClock = @import("time/fixed_clock.zig").FixedClock;
 pub const MergeStructs = @import("shared/merge_structs.zig").MergeStructs;
 pub const SlidingWindow = @import("shared/sliding_window.zig").SlidingWindow;
 
-pub const ThrottledSystem = @import("system/throttled_system.zig").ThrottledSystem;
-pub const ThrottledSystemN = @import("system/throttled_system.zig").ThrottledSystemN;
-pub const Metrics = @import("system/throttled_system.zig").Metrics;
-
 const access_mod = @import("schedule/access.zig");
 pub const Read = access_mod.Read;
 pub const Write = access_mod.Write;
@@ -96,6 +92,9 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
     try std.testing.expect(!@hasDecl(Root, "GroupHook"));
     try std.testing.expect(!@hasDecl(Root, "CommandQueues"));
     try std.testing.expect(!@hasDecl(Root, "InputState"));
+    try std.testing.expect(!@hasDecl(Root, "ThrottledSystem"));
+    try std.testing.expect(!@hasDecl(Root, "ThrottledSystemN"));
+    try std.testing.expect(!@hasDecl(Root, "Metrics"));
 }
 
 test {
@@ -112,7 +111,6 @@ test {
     _ = @import("time/fixed_clock.zig");
     _ = @import("shared/merge_structs.zig");
     _ = @import("shared/sliding_window.zig");
-    _ = @import("system/throttled_system.zig");
     _ = @import("schedule/access.zig");
     _ = @import("schedule/conflict_graph.zig");
     _ = @import("schedule/executor.zig");

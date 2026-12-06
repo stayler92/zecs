@@ -8,6 +8,21 @@ public API may change without a major bump. Pin consumers to a tag.
 
 ## [Unreleased]
 
+### Added
+
+- Unmanaged paged `SparseSet(T)` with lazy sparse pages, zero-byte ZST tag support, strong OOM atomicity, and debug-only `structuralVersion()` tracking.
+- Value-carrying `Singleton(T)` with comptime-resolved `init`/`deinit` and explicit `StoreKind` (`entity_store` / `singleton`).
+- Single pure-data, unpinned `World(Config)` with hook-free comptime `FullOwning` groups, `world.syncGroups()`, field-tag component helpers (`addComponent`/`removeComponent`/`getComponent`), `world.ref(id)`, and `MergeStructs`.
+- Even/odd generational entity liveness (`even` = alive, `odd` = dead/recycled) across `World`, `EntityReserver`, and `entity/constants.zig`, ensuring uncommitted fresh and recycled reservations consistently report `isAlive == false` until `commitReservations()`.
+- Subset-typed deferred `Commands(SubsetStores)`, generic multi-reader `EventQueue(T)`, and `FixedClock`.
+- Comptime `ConflictGraph`, multi-stage `Schedule(World, RunCtx, Stages)` with deterministic sync points, single-threaded (`runSingleThreaded`) and Zig 0.17 `std.Io` multi-threaded (`runMultiThreaded`) Task DAG runners, `.main_thread` affinity, and compiler-enforced views (`Read`/`Write`, `ReadSingleton`/`WriteSingleton`, `*Field` variants, `Entities`, `Group`, `EventReader`, `EventWriter`).
+
+### Removed
+
+- Legacy storage/world wrappers (`DenseSparseSet`, `RingBufferedSparseSet`, `DoubleBufferedSparseSet`, `ComponentStore`, `SingletonStore`, `WorldWithGroups`, `WorldWithRender`, `WorldWithGroupsAndRender`, `GroupHook`, `CommandQueues`, `InputState`).
+- Standalone `query`/`queryExclude`/`makeQueries` and `Schedule` `Query`/`QueryExclude` views (replaced by direct `Read`/`Write` slice iteration and `Group` views).
+- Retired pre-`Schedule` wrappers (`ThrottledSystem`, `ThrottledSystemN`, `Metrics`, `render_system.zig`).
+
 ## [0.2.0] — 2026-12-05
 
 ### Added
