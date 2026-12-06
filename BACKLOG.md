@@ -9,7 +9,7 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 ## Priority 1 — Validate in a Real Consumer & Release
 
 ### BL-01: Tag & Release `0.3.0`
-- **Status:** Ready
+- **Status:** Done (`0.3.0` released)
 - **Why:** `main` contains a full architectural rewrite since `0.2.0` (paged `SparseSet`, `Singleton`, pure-data `World(Config)`, `Commands`, `EventQueue`, `FixedClock`, `Schedule`, `Entities`, query removal, legacy cleanup). Tagging `0.3.0` lets consumers pin a clean milestone.
 - **Scope:** Move `[Unreleased]` entries in `CHANGELOG.md` into `0.3.0`, verify `zig build test` in both `Debug` and `ReleaseFast`, check `build.zig.zon` version, and create tag `0.3.0` (no `v` prefix).
 - **Entrypoint:** Direct implementation (small chore; no OpenSpec change needed).

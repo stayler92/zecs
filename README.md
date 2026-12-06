@@ -17,7 +17,7 @@ command/event sync points, and both single-threaded and multi-threaded
 
 ```zig
 // build.zig.zon — after:
-//   zig fetch --save git+https://github.com/stayler92/zecs#0.2.0
+//   zig fetch --save git+https://github.com/stayler92/zecs#0.3.0
 ```
 
 ```zig
@@ -140,8 +140,8 @@ zig build example
 
 ## Versioning
 
-- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`0.2.0`).
-- `zig fetch --save git+https://github.com/stayler92/zecs#0.2.0`
+- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`0.3.0`).
+- `zig fetch --save git+https://github.com/stayler92/zecs#0.3.0`
 - Do not pin `main` / `develop`.
 
 ## License

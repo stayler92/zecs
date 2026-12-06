@@ -8,6 +8,8 @@ public API may change without a major bump. Pin consumers to a tag.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-06
+
 ### Added
 
 - Unmanaged paged `SparseSet(T)` with lazy sparse pages, zero-byte ZST tag support, strong OOM atomicity, and debug-only `structuralVersion()` tracking.
@@ -16,6 +18,11 @@ public API may change without a major bump. Pin consumers to a tag.
 - Even/odd generational entity liveness (`even` = alive, `odd` = dead/recycled) across `World`, `EntityReserver`, and `entity/constants.zig`, ensuring uncommitted fresh and recycled reservations consistently report `isAlive == false` until `commitReservations()`.
 - Subset-typed deferred `Commands(SubsetStores)`, generic multi-reader `EventQueue(T)`, and `FixedClock`.
 - Comptime `ConflictGraph`, multi-stage `Schedule(World, RunCtx, Stages)` with deterministic sync points, single-threaded (`runSingleThreaded`) and Zig 0.17 `std.Io` multi-threaded (`runMultiThreaded`) Task DAG runners, `.main_thread` affinity, and compiler-enforced views (`Read`/`Write`, `ReadSingleton`/`WriteSingleton`, `*Field` variants, `Entities`, `Group`, `EventReader`, `EventWriter`).
+
+### Changed
+
+- Updated `examples/movers.zig` and `examples/render_observer.zig` to the pure-data `World` and `Schedule` architecture (including ST/MT schedule parity and a strictly read-only `*const World` render schedule).
+- Removed stale `CONTEXT.md` entry from `build.zig.zon` package paths.
 
 ### Removed
 
@@ -104,6 +111,7 @@ Initial extract of the raw ECS from
   an ANSI renderer. Planned for 0.2; see [docs/roadmap.md](docs/roadmap.md).
 - Renderer, game systems, templates, HUD.
 
+[0.3.0]: https://github.com/stayler92/zecs/releases/tag/0.3.0
 [0.2.0]: https://github.com/stayler92/zecs/releases/tag/0.2.0
 [0.1.3]: https://github.com/stayler92/zecs/releases/tag/0.1.3
 [0.1.2]: https://github.com/stayler92/zecs/releases/tag/0.1.2
