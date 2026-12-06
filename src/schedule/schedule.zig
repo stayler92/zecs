@@ -238,16 +238,6 @@ fn StageStorage(comptime Graph: type) type {
     };
 }
 
-fn QueryHoldersType(comptime params: []const cg.ParamInfo) type {
-    comptime {
-        var ts: [params.len]type = undefined;
-        for (params, 0..) |p, i| {
-            ts[i] = if (p.kind == .query_ptr) @typeInfo(p.param_type).pointer.child else void;
-        }
-        return @Tuple(&ts);
-    }
-}
-
 fn firstExclusiveAfter(comptime Graph: type, comptime start_idx: usize) usize {
     comptime {
         for (start_idx..Graph.system_count) |i| {
@@ -436,9 +426,6 @@ pub fn Schedule(
                         try env.world.commitReservations();
                     }
 
-                    var cursors: [meta.params.len]usize = @splat(0);
-                    var query_holders: QueryHoldersType(meta.params) = undefined;
-
                     var args: std.meta.ArgsTuple(@TypeOf(System.run)) = undefined;
                     inline for (meta.params, 0..) |p, pi| {
                         const arg_slot = std.fmt.comptimePrint("{d}", .{pi});
@@ -464,13 +451,8 @@ pub fn Schedule(
                                 const sname = store_names[p.store_idx];
                                 @field(args, arg_slot) = p.param_type.init(&@field(env.world.stores, sname));
                             },
-                            .query => {
-                                @field(args, arg_slot) = p.param_type.fromStores(&env.world.stores, &cursors[pi]);
-                            },
-                            .query_ptr => {
-                                const Child = @typeInfo(p.param_type).pointer.child;
-                                @field(query_holders, arg_slot) = Child.fromStores(&env.world.stores, &cursors[pi]);
-                                @field(args, arg_slot) = &@field(query_holders, arg_slot);
+                            .entities => {
+                                @field(args, arg_slot) = access.Entities.init(env.world.generations.items);
                             },
                             .group => {
                                 @field(args, arg_slot) = p.param_type.fromWorld(env.world);
@@ -630,9 +612,9 @@ test "Schedule - cross-stage Commands spawn packs FullOwning group and matches s
     };
 
     const DamageSystem = struct {
-        pub fn run(q: access.Query(.{access.Write(Health)})) void {
-            while (q.next()) |row| {
-                row.c0.hp -= 5;
+        pub fn run(health: access.Write(Health)) void {
+            for (health.valuesMut()) |*h| {
+                h.hp -= 5;
             }
         }
     };
@@ -927,4 +909,132 @@ test "Schedule - stateful init(allocator) and errdefer rollback leak nothing, st
         }
     }
     try testing.expectEqual(@as(usize, 6), world.stores.sounds.get().len());
+}
+
+test "Schedule - Entities view enables DeathSystem, safe Target deref across recycles, and read-only RenderSchedule" {
+    const Target = struct { ref: world_mod.EntityRef };
+    const Observed = struct { live_sum: i32 = 0, stale_hits: usize = 0 };
+
+    const CombatStores = struct {
+        pos: SparseSet(Pos),
+        health: SparseSet(Health),
+        target: SparseSet(Target),
+        observed: Singleton(Observed),
+    };
+    const CombatWorld = world_mod.World(.{ .stores = CombatStores });
+
+    const DeathSystem = struct {
+        pub fn run(
+            entities: access.Entities,
+            health: access.Read(Health),
+            cmds: *Commands(world_mod.Empty),
+        ) !void {
+            for (health.entities(), health.values()) |eid, h| {
+                if (h.hp <= 0) {
+                    try cmds.destroy(entities.ref(eid).?);
+                }
+            }
+        }
+    };
+
+    const TargetTrackerSystem = struct {
+        pub fn run(
+            entities: access.Entities,
+            targets: access.Read(Target),
+            pos: access.Read(Pos),
+            observed: access.WriteSingleton(Observed),
+        ) void {
+            observed.getMut().* = .{};
+            for (targets.values()) |t| {
+                if (entities.deref(t.ref)) |tid| {
+                    if (pos.get(tid)) |p| {
+                        observed.getMut().live_sum += @intFromFloat(p.x);
+                    }
+                } else {
+                    observed.getMut().stale_hits += 1;
+                }
+            }
+        }
+    };
+
+    const CombatSchedule = Schedule(CombatWorld, void, .{
+        stage(.reap, .{DeathSystem}),
+        stage(.track, .{TargetTrackerSystem}),
+    });
+
+    const RenderCtx = struct { alive_targets: *usize };
+    const RenderInspectSystem = struct {
+        pub fn run(
+            ctx: RenderCtx,
+            entities: access.Entities,
+            targets: access.Read(Target),
+        ) void {
+            var count: usize = 0;
+            for (targets.values()) |t| {
+                if (entities.isAlive(t.ref)) count += 1;
+            }
+            ctx.alive_targets.* = count;
+        }
+    };
+    const RenderSchedule = Schedule(CombatWorld, RenderCtx, .{
+        stage(.render, .{RenderInspectSystem}),
+    });
+    try testing.expect(RenderSchedule.is_read_only);
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .limited(4) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    for ([_]?std.Io{ null, io }) |maybe_io| {
+        var world = CombatWorld.init(testing.allocator);
+        defer world.deinit();
+        var combat_sched = try CombatSchedule.init(testing.allocator);
+        defer combat_sched.deinit();
+        var render_sched = try RenderSchedule.init(testing.allocator);
+        defer render_sched.deinit();
+
+        const alive_target = try world.createEntity();
+        try world.addComponent(alive_target, .pos, .{ .x = 10, .y = 0 });
+        try world.addComponent(alive_target, .health, .{ .hp = 50 });
+
+        const doomed_target = try world.createEntity();
+        try world.addComponent(doomed_target, .pos, .{ .x = 999, .y = 0 });
+        try world.addComponent(doomed_target, .health, .{ .hp = 0 });
+
+        const turret1 = try world.createEntity();
+        try world.addComponent(turret1, .target, .{ .ref = alive_target });
+
+        const turret2 = try world.createEntity();
+        try world.addComponent(turret2, .target, .{ .ref = doomed_target });
+
+        // Tick 1: reap stage destroys doomed_target; track stage sees alive_target only
+        if (maybe_io) |run_io| {
+            try combat_sched.runMultiThreaded(&world, {}, run_io);
+        } else {
+            try combat_sched.runSingleThreaded(&world, {});
+        }
+        try testing.expect(world.isAlive(alive_target));
+        try testing.expect(!world.isAlive(doomed_target));
+        try testing.expectEqual(@as(i32, 10), world.stores.observed.get().live_sum);
+        try testing.expectEqual(@as(usize, 1), world.stores.observed.get().stale_hits);
+
+        // Recycle doomed_target's slot with a new entity at x = 500; turret2 MUST still see stale!
+        const recycled = try world.createEntity();
+        try testing.expectEqual(doomed_target.id, recycled.id);
+        try world.addComponent(recycled, .pos, .{ .x = 500, .y = 0 });
+
+        if (maybe_io) |run_io| {
+            try combat_sched.runMultiThreaded(&world, {}, run_io);
+        } else {
+            try combat_sched.runSingleThreaded(&world, {});
+        }
+        try testing.expectEqual(@as(i32, 10), world.stores.observed.get().live_sum);
+        try testing.expectEqual(@as(usize, 1), world.stores.observed.get().stale_hits);
+
+        // Read-only RenderSchedule using Entities runs against *const CombatWorld
+        var alive_targets: usize = 0;
+        const const_world: *const CombatWorld = &world;
+        try render_sched.runSingleThreaded(const_world, .{ .alive_targets = &alive_targets });
+        try testing.expectEqual(@as(usize, 1), alive_targets);
+    }
 }

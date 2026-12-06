@@ -9,7 +9,6 @@ const GenerationType = constants.GenerationType;
 pub const EntityRef = constants.EntityRef;
 pub const EntityReserver = @import("entity/reserver.zig").EntityReserver;
 const commands_mod = @import("command/commands.zig");
-const query_mod = @import("query/query.zig");
 const group_mod = @import("group/group.zig");
 
 /// Shared zero-field struct. Used as the default `WorldConfig.groups` and for
@@ -134,10 +133,13 @@ pub fn World(comptime config: WorldConfig) type {
         // -------------------------------------------------------------------
 
         /// Allocate a new entity immediately, reusing recycled IDs when available.
+        /// Live entities always carry even generations (`0, 2, 4, ...`).
         pub fn createEntity(self: *Self) !EntityRef {
             std.debug.assert(!self.reservations_active);
             if (self.recycled.items.len > 0) {
                 const id = self.recycled.pop().?;
+                std.debug.assert((self.generations.items[id] & 1) == 1);
+                self.generations.items[id] +%= 1;
                 return .{ .id = id, .gen = self.generations.items[id] };
             }
             if (self.next_entity >= std.math.maxInt(EntityIdType)) return error.TooManyEntities;
@@ -148,22 +150,30 @@ pub fn World(comptime config: WorldConfig) type {
         }
 
         /// Atomic destroy: unpack/clear components across all entity stores,
-        /// bump generation, and recycle the ID. Idempotent on stale refs.
-        pub fn destroyEntity(self: *Self, ref: EntityRef) !void {
+        /// bump generation from even (live) to odd (dead), and recycle the ID.
+        /// Idempotent on stale refs.
+        pub fn destroyEntity(self: *Self, ref_to_destroy: EntityRef) !void {
             std.debug.assert(!self.reservations_active);
-            if (!self.isAlive(ref)) return;
-            self.clearEntityComponents(ref.id);
-            self.generations.items[ref.id] +%= 1;
-            try self.recycled.append(self.allocator, ref.id);
+            if (!self.isAlive(ref_to_destroy)) return;
+            try self.recycled.ensureUnusedCapacity(self.allocator, 1);
+            self.clearEntityComponents(ref_to_destroy.id);
+            std.debug.assert((self.generations.items[ref_to_destroy.id] & 1) == 0);
+            self.generations.items[ref_to_destroy.id] +%= 1;
+            self.recycled.appendAssumeCapacity(ref_to_destroy.id);
         }
 
-        pub fn isAlive(self: *const Self, ref: EntityRef) bool {
-            if (ref.id >= self.generations.items.len) return false;
-            return self.generations.items[ref.id] == ref.gen;
+        pub fn isAlive(self: *const Self, entity_ref: EntityRef) bool {
+            return constants.isAliveSlice(self.generations.items, entity_ref);
         }
 
-        pub fn deref(self: *const Self, ref: EntityRef) ?EntityIdType {
-            return if (self.isAlive(ref)) ref.id else null;
+        pub fn deref(self: *const Self, entity_ref: EntityRef) ?EntityIdType {
+            return if (self.isAlive(entity_ref)) entity_ref.id else null;
+        }
+
+        /// Resolve a raw `EntityIdType` to its live generational `EntityRef`, or
+        /// `null` if `id` is out of bounds or currently dead/recycled.
+        pub fn ref(self: *const Self, id: EntityIdType) ?EntityRef {
+            return constants.refOfSlice(self.generations.items, id);
         }
 
         /// Open (or reuse an open) lock-free entity reservation window and
@@ -224,40 +234,40 @@ pub fn World(comptime config: WorldConfig) type {
         /// Maintains any owning `FullOwning` group in O(1).
         pub fn addComponent(
             self: *Self,
-            ref: EntityRef,
+            entity_ref: EntityRef,
             comptime field: anytype,
             value: @FieldType(Stores, resolveEntityStoreField(field)).Elem,
         ) !void {
-            if (!self.isAlive(ref)) return error.StaleEntity;
-            try self.insertEntityComponent(ref.id, field, value);
+            if (!self.isAlive(entity_ref)) return error.StaleEntity;
+            try self.insertEntityComponent(entity_ref.id, field, value);
         }
 
         /// Stale-checked component removal addressed by comptime field tag (e.g. `.pos`).
         /// Unpacks from any owning `FullOwning` group in O(1). No-op if ref is stale.
         pub fn removeComponent(
             self: *Self,
-            ref: EntityRef,
+            entity_ref: EntityRef,
             comptime field: anytype,
         ) void {
             const name = comptime resolveEntityStoreField(field);
-            if (!self.isAlive(ref)) return;
-            self.removeEntityComponentByName(ref.id, name);
+            if (!self.isAlive(entity_ref)) return;
+            self.removeEntityComponentByName(entity_ref.id, name);
         }
 
         /// Stale-checked component lookup addressed by comptime field tag (e.g. `.pos`).
         /// Preserves receiver constness: `*World` -> `?*T`, `*const World` -> `?*const T`.
         pub fn getComponent(
             self: anytype,
-            ref: EntityRef,
+            entity_ref: EntityRef,
             comptime field: anytype,
         ) ComponentPtrReturn(@TypeOf(self), field) {
             const name = comptime resolveEntityStoreField(field);
-            if (!self.isAlive(ref)) return null;
+            if (!self.isAlive(entity_ref)) return null;
             const ptr_info = @typeInfo(@TypeOf(self)).pointer;
             if (comptime ptr_info.attrs.@"const") {
-                return @field(self.stores, name).get(ref.id);
+                return @field(self.stores, name).get(entity_ref.id);
             } else {
-                return @field(self.stores, name).getMut(ref.id);
+                return @field(self.stores, name).getMut(entity_ref.id);
             }
         }
 
@@ -549,21 +559,35 @@ test "World - createEntity returns sequential IDs at generation 0" {
     try testing.expectEqual(@as(GenerationType, 0), e2.gen);
 }
 
-test "World - destroyEntity recycles id, bumps generation, and is idempotent" {
+test "World - destroyEntity transitions even -> odd -> even, rejects forged odd handles, and ref() tracks liveness" {
     var world = TestWorld.init(testing.allocator);
     defer world.deinit();
 
     const e0 = try world.createEntity();
-    _ = try world.createEntity();
+    const e1 = try world.createEntity();
+    try testing.expectEqual(@as(GenerationType, 0), e0.gen);
     try testing.expect(world.isAlive(e0));
+    try testing.expectEqual(e0, world.ref(e0.id).?);
+    try testing.expectEqual(e1, world.ref(e1.id).?);
+    try testing.expect(world.ref(999) == null);
 
     try world.destroyEntity(e0);
     try testing.expect(!world.isAlive(e0));
+    try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e0.id]);
+    // Forged odd handle matching the dead slot's generation MUST still be rejected
+    try testing.expect(!world.isAlive(.{ .id = e0.id, .gen = 1 }));
+    try testing.expect(world.deref(.{ .id = e0.id, .gen = 1 }) == null);
+    try testing.expect(!world.isAlive(EntityRef.invalid));
+    try testing.expect(world.ref(e0.id) == null);
+    try testing.expect(world.ref(e1.id) != null);
     try world.destroyEntity(e0); // idempotent
 
     const recycled = try world.createEntity();
     try testing.expectEqual(e0.id, recycled.id);
-    try testing.expect(recycled.gen != e0.gen);
+    try testing.expectEqual(@as(GenerationType, 2), recycled.gen);
+    try testing.expect(world.isAlive(recycled));
+    try testing.expect(!world.isAlive(e0));
+    try testing.expectEqual(recycled, world.ref(recycled.id).?);
     try testing.expect(!world.isAlive(.{ .id = 999, .gen = 0 }));
 }
 
@@ -637,22 +661,27 @@ test "World - atomic reserveEntity and commitReservations" {
     defer world.deinit();
 
     const e0 = try world.createEntity();
-    try world.destroyEntity(e0); // recycled = [0], gen[0] = 1
+    try world.destroyEntity(e0); // recycled = [0], gen[0] = 1 (odd = dead)
 
     const r_recycled = try world.reserveEntity();
     const r_fresh = try world.reserveEntity();
 
     try testing.expectEqual(e0.id, r_recycled.id);
-    try testing.expectEqual(@as(GenerationType, 1), r_recycled.gen);
+    try testing.expectEqual(@as(GenerationType, 2), r_recycled.gen);
     try testing.expectEqual(@as(EntityIdType, 1), r_fresh.id);
     try testing.expectEqual(@as(GenerationType, 0), r_fresh.gen);
 
-    // Fresh reserved entity is not alive until commitReservations
+    // Both recycled and fresh reserved entities are NOT alive until commitReservations
+    try testing.expect(!world.isAlive(r_recycled));
     try testing.expect(!world.isAlive(r_fresh));
+    try testing.expect(world.ref(r_recycled.id) == null);
+    try testing.expect(world.ref(r_fresh.id) == null);
 
     try world.commitReservations();
     try testing.expect(world.isAlive(r_recycled));
     try testing.expect(world.isAlive(r_fresh));
+    try testing.expectEqual(r_recycled, world.ref(r_recycled.id).?);
+    try testing.expectEqual(r_fresh, world.ref(r_fresh.id).?);
 
     try world.addComponent(r_fresh, .health, 99);
     try testing.expectEqual(@as(Health, 99), world.getComponent(r_fresh, .health).?.*);
@@ -790,34 +819,4 @@ test "group: drift detection catches raw store mutation and syncGroups reconcile
     for (g.entities) |eid| {
         try testing.expect(eid == e0.id or eid == e2.id);
     }
-}
-
-test "query & queryExclude work directly against World.stores" {
-    var world = TestWorld.init(testing.allocator);
-    defer world.deinit();
-
-    const e1 = try world.createEntity();
-    const e2 = try world.createEntity();
-    const e3 = try world.createEntity();
-
-    try world.addComponent(e1, .health, 10);
-    try world.addComponent(e1, .speed, 1.5);
-    try world.addComponent(e1, .armor, true);
-    try world.addComponent(e2, .health, 20);
-    try world.addComponent(e2, .speed, 2.5);
-    try world.addComponent(e3, .health, 30);
-
-    var q = query_mod.query(&world.stores, &.{ Speed, Health });
-    var count: usize = 0;
-    while (q.next()) |r| {
-        count += 1;
-        try testing.expect(r.entity == e1.id or r.entity == e2.id);
-    }
-    try testing.expectEqual(@as(usize, 2), count);
-
-    var qe = query_mod.queryExclude(&world.stores, &.{Health}, &.{ Speed, Armor });
-    const r = qe.next() orelse return error.TestUnexpectedNull;
-    try testing.expectEqual(e3.id, r.entity);
-    try testing.expectEqual(@as(Health, 30), r.c0.*);
-    try testing.expect(qe.next() == null);
 }
