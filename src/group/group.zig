@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const EntityIdType = @import("../entity/constants.zig").EntityIdType;
 const SparseSet = @import("../store/sparse_set.zig").SparseSet;
 const StoreKind = @import("../store/store_kind.zig").StoreKind;
+const log = @import("../log.zig");
 
 // ---------------------------------------------------------------------------
 // FullOwning — comptime marker for Groups declaration fields
@@ -307,6 +308,7 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
             comptime field_name: []const u8,
             entity_id: EntityIdType,
         ) void {
+            const gname = g_info.field_names[group_idx];
             const owned = g_info.field_types[group_idx].owned_fields;
             const size = self.sizes[group_idx];
 
@@ -316,6 +318,13 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
                 return;
             };
             if (idx < size) {
+                log.trace(.group, "Group(.{s}).packEntity(.{s}): entity={d} already packed at slot={d} (size={d})", .{
+                    gname,
+                    field_name,
+                    entity_id,
+                    idx,
+                    size,
+                });
                 self.recordGroupVersions(stores, group_idx);
                 return; // already packed
             }
@@ -324,6 +333,12 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
             inline for (owned) |fname| {
                 if (comptime std.mem.eql(u8, fname, field_name)) continue;
                 if (!@field(stores.*, fname).contains(entity_id)) {
+                    log.trace(.group, "Group(.{s}).packEntity(.{s}): entity={d} incomplete (missing .{s})", .{
+                        gname,
+                        field_name,
+                        entity_id,
+                        fname,
+                    });
                     self.recordGroupVersions(stores, group_idx);
                     return;
                 }
@@ -337,6 +352,13 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
             }
             self.sizes[group_idx] = size + 1;
             self.recordGroupVersions(stores, group_idx);
+            log.trace(.group, "Group(.{s}).packEntity(.{s}): packed entity={d} at slot={d} (new_size={d})", .{
+                gname,
+                field_name,
+                entity_id,
+                size,
+                size + 1,
+            });
 
             if (builtin.mode.runtimeSafety()) {
                 self.debugAssertMember(stores, group_idx, entity_id);
@@ -352,13 +374,23 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
             comptime field_name: []const u8,
             entity_id: EntityIdType,
         ) void {
+            const gname = g_info.field_names[group_idx];
             const owned = g_info.field_types[group_idx].owned_fields;
             const size = self.sizes[group_idx];
             if (size == 0) return;
 
             const primary = &@field(stores.*, field_name);
             const idx = primary.indexOf(entity_id) orelse return;
-            if (idx >= size) return; // not a member of the packed prefix
+            if (idx >= size) {
+                log.trace(.group, "Group(.{s}).unpackEntity(.{s}): entity={d} outside prefix (idx={d} >= size={d})", .{
+                    gname,
+                    field_name,
+                    entity_id,
+                    idx,
+                    size,
+                });
+                return; // not a member of the packed prefix
+            }
 
             if (builtin.mode.runtimeSafety()) {
                 self.debugAssertMember(stores, group_idx, entity_id);
@@ -372,6 +404,14 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
                 store.swapDense(eidx, s);
             }
             self.sizes[group_idx] = s;
+            log.trace(.group, "Group(.{s}).unpackEntity(.{s}): unpacked entity={d} (slot={d}->{d}, new_size={d})", .{
+                gname,
+                field_name,
+                entity_id,
+                idx,
+                s,
+                s,
+            });
         }
 
         /// Clear every owned store of `group_idx` retaining capacity and reset size to 0.
@@ -386,7 +426,9 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
 
         /// Linear-time in-place partition reconciling `group_idx` after bulk raw store loads.
         pub fn syncGroup(self: *Self, stores: *Stores, comptime group_idx: usize) void {
+            const gname = g_info.field_names[group_idx];
             const owned = g_info.field_types[group_idx].owned_fields;
+            const prev_size = self.sizes[group_idx];
 
             // Choose the smallest owned store as the scan driver.
             var min_idx: usize = 0;
@@ -402,6 +444,10 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
             if (min_count == 0) {
                 self.sizes[group_idx] = 0;
                 self.recordGroupVersions(stores, group_idx);
+                log.info(.group, "Group(.{s}).syncGroup: reconciled size={d}->0 (empty driver)", .{
+                    gname,
+                    prev_size,
+                });
                 return;
             }
 
@@ -430,6 +476,13 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
                             write_idx += 1;
                         }
                     }
+                    log.info(.group, "Group(.{s}).syncGroup: driver=.{s} ({d}), reconciled size={d}->{d}", .{
+                        gname,
+                        driver_name,
+                        n,
+                        prev_size,
+                        write_idx,
+                    });
                 }
             }
 
@@ -487,6 +540,12 @@ pub fn GroupState(comptime Stores: type, comptime Groups: type) type {
                 const actual = @field(stores.*, fname).structuralVersion();
                 const expected = self.versions[slot];
                 if (actual != expected) {
+                    log.warn(.group, "Group(.{s}).assertNoGroupDrift: store .{s} drifted (version {d} != {d})", .{
+                        gname,
+                        fname,
+                        actual,
+                        expected,
+                    });
                     std.debug.panic(
                         "FullOwning group '{s}' store '{s}' was structurally mutated outside World (version {d} != {d}); use World.addComponent/removeComponent/clearGroup or call World.syncGroups()",
                         .{ gname, fname, actual, expected },

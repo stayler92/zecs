@@ -125,6 +125,28 @@ zig build example
 | `Read` / `Write` / `ReadSingleton` / `WriteSingleton` | Compiler-enforced system views (`*Field` variants disambiguate duplicate types); `Write` omits structural mutations |
 | `Entities` / `EventReader` / `EventWriter` | Read-only entity liveness view (`isAlive`, `deref`, `ref`) and parallel-safe staged event views |
 | `MergeStructs` / `SlidingWindow` | Comptime struct composition (`SimStores` + `RenderStores`) and fixed-capacity chronological ring |
+| `log` / `LogLevel` / `LogCategory` | Comptime-strippable debug logging (`std.log.scoped(.zecs)`) with runtime level & subsystem category filtering |
+
+## Debug logging
+
+`zecs` includes deep internal logging covering `World` lifecycle & stale-ref diagnostics, `FullOwning` group packing/unpacking/drift, `SparseSet` page & swap activity, `Commands` queueing/flushing, `EventQueue` merges, `Schedule` DAG plans & stage/system dispatch, `TaskDagRunner` edge unlocks, and `FixedClock` clamping:
+
+- **Compiled out in release builds**: Logging compiles to zero bytes and zero codegen in `ReleaseSafe`, `ReleaseFast`, and `ReleaseSmall` by default.
+- **Opt-in in Debug builds**: Starts at `.off` by default so normal runs and tests stay quiet. Toggle dynamically at runtime (lock-free, thread-safe):
+
+```zig
+// Ordered levels: .off, .err, .warn, .info, .debug, .trace
+ecs.log.setLevel(.debug); // frame/stage/entity/flush visibility
+ecs.log.setLevel(.trace); // deep per-component, group swap, and DAG edge tracing
+
+// Optional: focus on specific subsystems at 60 FPS (defaults to .all)
+ecs.log.setCategories(.{ .group = true, .commands = true, .schedule = true });
+```
+
+- **Build-time options** (CLI or `b.dependency("zecs", .{ ... })`):
+  - `log_level` (`off|err|warn|info|debug|trace`, default `off`): initial runtime level when logging is compiled in.
+  - `enable_logging` (`bool`, default `optimize == .debug`): force logging on in a release build or compile it out in Debug.
+- **Output routing**: Emits via `std.log.scoped(.zecs)` with `[category]` prefixes so your app's `std.options.logFn` controls destination and formatting (or install a direct callback in Debug builds with `ecs.log.setSink(...)`).
 
 ## Core design choices
 

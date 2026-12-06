@@ -13,6 +13,7 @@
 //!   - safe first-error capture that drains all in-flight tasks before unwinding stack state.
 const std = @import("std");
 const ThreadAffinity = @import("access.zig").ThreadAffinity;
+const log = @import("../log.zig");
 
 /// Zero-thread, zero-atomic single-threaded stage runner.
 ///
@@ -44,11 +45,21 @@ pub const TaskDagRunner = struct {
         // Fast path: single-system or all-main-thread stage runs inline with
         // zero atomics and zero std.Io.Group overhead.
         if (comptime N == 1 or Graph.all_main_thread) {
+            log.debug(.executor, "TaskDagRunner.run: inline fast path ({d} tasks, all_main_thread={})", .{
+                N,
+                Graph.all_main_thread,
+            });
             inline for (0..N) |i| {
                 try dispatchFn(i, env);
             }
             return;
         }
+
+        log.debug(.executor, "TaskDagRunner.run: DAG dispatch ({d} tasks, {d} roots, has_main_thread={})", .{
+            N,
+            Graph.roots.len,
+            Graph.has_main_thread,
+        });
 
         const EnvPtr = @TypeOf(env);
 
@@ -76,7 +87,11 @@ pub const TaskDagRunner = struct {
                 }
             }
 
-            fn recordError(state: *State, err: anyerror) void {
+            fn recordError(state: *State, task_idx: u16, err: anyerror) void {
+                log.warn(.executor, "TaskDagRunner: task {d} failed with error.{t}; draining in-flight tasks", .{
+                    task_idx,
+                    err,
+                });
                 state.err_mutex.lockUncancelable(state.io);
                 defer state.err_mutex.unlock(state.io);
                 if (state.first_err == null) {
@@ -104,28 +119,42 @@ pub const TaskDagRunner = struct {
                 switch (task_idx) {
                     inline 0...N - 1 => |idx| {
                         inline for (Graph.dependents[idx]) |dep| {
-                            if (state.remaining_deps[dep].fetchSub(1, .acq_rel) == 1) {
+                            const prev_deps = state.remaining_deps[dep].fetchSub(1, .acq_rel);
+                            if (prev_deps == 1) {
                                 if (comptime Graph.affinities[dep] == .main_thread) {
                                     if (comptime on_main_thread) {
                                         if (next_inline == null) {
+                                            log.trace(.executor, "TaskDagRunner: task {d} unlocked main task {d} (inline chain)", .{ idx, dep });
                                             next_inline = dep;
                                         } else {
+                                            log.trace(.executor, "TaskDagRunner: task {d} unlocked main task {d} (queued)", .{ idx, dep });
                                             pushMainTask(state, dep);
                                         }
                                     } else {
+                                        log.trace(.executor, "TaskDagRunner: worker task {d} unlocked main task {d} (queued)", .{ idx, dep });
                                         pushMainTask(state, dep);
                                     }
                                 } else {
                                     if (comptime !on_main_thread) {
                                         if (next_inline == null) {
+                                            log.trace(.executor, "TaskDagRunner: task {d} unlocked task {d} (inline chain)", .{ idx, dep });
                                             next_inline = dep;
                                         } else {
+                                            log.trace(.executor, "TaskDagRunner: task {d} unlocked task {d} (async spawn)", .{ idx, dep });
                                             state.io_group.async(state.io, workerEntry, .{ state, dep });
                                         }
                                     } else {
+                                        log.trace(.executor, "TaskDagRunner: main task {d} unlocked task {d} (async spawn)", .{ idx, dep });
                                         state.io_group.async(state.io, workerEntry, .{ state, dep });
                                     }
                                 }
+                            } else {
+                                log.trace(.executor, "TaskDagRunner: task {d} decremented dep {d} ({d}->{d})", .{
+                                    idx,
+                                    dep,
+                                    prev_deps,
+                                    prev_deps - 1,
+                                });
                             }
                         }
                     },
@@ -149,8 +178,10 @@ pub const TaskDagRunner = struct {
                 while (cur) |task_idx| {
                     if (!state.has_err.load(.acquire)) {
                         dispatchRuntime(task_idx, state.env) catch |err| {
-                            recordError(state, err);
+                            recordError(state, task_idx, err);
                         };
+                    } else {
+                        log.trace(.executor, "TaskDagRunner: skipped worker task {d} due to prior error", .{task_idx});
                     }
                     cur = completeTaskAndUnlock(state, task_idx, false);
                 }
@@ -161,8 +192,10 @@ pub const TaskDagRunner = struct {
                 while (cur) |task_idx| {
                     if (!state.has_err.load(.acquire)) {
                         dispatchRuntime(task_idx, state.env) catch |err| {
-                            recordError(state, err);
+                            recordError(state, task_idx, err);
                         };
+                    } else {
+                        log.trace(.executor, "TaskDagRunner: skipped main task {d} due to prior error", .{task_idx});
                     }
                     cur = completeTaskAndUnlock(state, task_idx, true);
                 }

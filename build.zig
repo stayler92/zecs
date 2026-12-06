@@ -1,13 +1,42 @@
 const std = @import("std");
 
+pub const LogLevel = enum {
+    off,
+    err,
+    warn,
+    info,
+    debug,
+    trace,
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const enable_logging = b.option(
+        bool,
+        "enable_logging",
+        "Compile in zecs debug logging (default: true in Debug, false in Release modes)",
+    ) orelse (optimize == .debug);
+
+    const log_level = b.option(
+        LogLevel,
+        "log_level",
+        "Initial zecs runtime log level when logging is enabled (default: off)",
+    ) orelse .off;
+
+    const options = b.addOptions();
+    options.addOption(bool, "enable_logging", enable_logging);
+    options.addOption(LogLevel, "log_level", if (enable_logging) log_level else .off);
+    const options_mod = options.createModule();
 
     const mod = b.addModule("ecs", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "build_options", .module = options_mod },
+        },
     });
 
     const unit_tests = b.addTest(.{
@@ -15,6 +44,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "build_options", .module = options_mod },
+            },
         }),
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);

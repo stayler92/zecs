@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig");
 
 /// Unmanaged generic multi-reader event queue.
 ///
@@ -24,10 +25,18 @@ pub fn EventQueue(comptime T: type) type {
 
         pub fn push(self: *Self, allocator: std.mem.Allocator, value: T) std.mem.Allocator.Error!void {
             try self.list.append(allocator, value);
+            log.trace(.event, "EventQueue({s}).push: len={d}", .{ @typeName(T), self.list.items.len });
         }
 
         pub fn appendSlice(self: *Self, allocator: std.mem.Allocator, slice: []const T) std.mem.Allocator.Error!void {
             try self.list.appendSlice(allocator, slice);
+            if (slice.len > 0) {
+                log.trace(.event, "EventQueue({s}).appendSlice: added={d}, len={d}", .{
+                    @typeName(T),
+                    slice.len,
+                    self.list.items.len,
+                });
+            }
         }
 
         pub fn items(self: *const Self) []const T {
@@ -47,16 +56,37 @@ pub fn EventQueue(comptime T: type) type {
         }
 
         pub fn clearRetainingCapacity(self: *Self) void {
+            const prev_len = self.list.items.len;
             self.list.clearRetainingCapacity();
+            if (prev_len > 0) {
+                log.trace(.event, "EventQueue({s}).clearRetainingCapacity: cleared={d}", .{
+                    @typeName(T),
+                    prev_len,
+                });
+            }
         }
 
         pub fn clearAndFree(self: *Self, allocator: std.mem.Allocator) void {
+            const prev_len = self.list.items.len;
+            const prev_cap = self.list.capacity;
             self.list.clearAndFree(allocator);
+            log.trace(.event, "EventQueue({s}).clearAndFree: cleared={d}, freed_cap={d}", .{
+                @typeName(T),
+                prev_len,
+                prev_cap,
+            });
         }
 
         /// Swap backing buffers with another queue in O(1) (for double-buffered workflows).
         pub fn swap(self: *Self, other: *Self) void {
+            const self_len = self.list.items.len;
+            const other_len = other.list.items.len;
             std.mem.swap(std.ArrayList(T), &self.list, &other.list);
+            log.trace(.event, "EventQueue({s}).swap: len {d} <-> {d}", .{
+                @typeName(T),
+                self_len,
+                other_len,
+            });
         }
     };
 }

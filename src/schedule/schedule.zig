@@ -7,6 +7,7 @@ const access = @import("access.zig");
 const cg = @import("conflict_graph.zig");
 const executor = @import("executor.zig");
 const EventQueue = @import("../event/event_queue.zig").EventQueue;
+const log = @import("../log.zig");
 
 /// Declare a named execution stage containing an ordered list of system structs.
 ///
@@ -360,6 +361,10 @@ pub fn Schedule(
                 stage_storage[s] = try SStore.init(allocator);
                 initialized += 1;
             }
+            log.info(.schedule, "Schedule.init: {d} stages (read_only={})", .{ num_stages, read_only });
+            if (log.isEnabled(.debug, .schedule)) {
+                log.debug(.schedule, "Schedule plan:\n{s}", .{formatPlan()});
+            }
             return .{
                 .allocator = allocator,
                 .stages = stage_storage,
@@ -368,6 +373,7 @@ pub fn Schedule(
 
         /// Release all stateful system resources and per-system staging buffers.
         pub fn deinit(self: *Self) void {
+            log.info(.schedule, "Schedule.deinit: {d} stages", .{num_stages});
             inline for (0..num_stages) |s| {
                 self.stages[s].deinit(self.allocator);
             }
@@ -402,7 +408,17 @@ pub fn Schedule(
             maybe_io: ?std.Io,
         ) anyerror!void {
             const Graph = graphs[s];
-            if (comptime Graph.system_count == 0) return;
+            const sname_stage = stage_types[s].stage_name;
+            if (comptime Graph.system_count == 0) {
+                log.trace(.schedule, "Schedule.stage(.{s}): empty, skipped", .{sname_stage});
+                return;
+            }
+
+            log.debug(.schedule, "Schedule.stage(.{s}): start ({d} systems, {s})", .{
+                sname_stage,
+                Graph.system_count,
+                if (maybe_io != null) "MT" else "ST",
+            });
 
             const SStore = StageStorage(Graph);
             const stage_store: *SStore = &self.stages[s];
@@ -420,6 +436,11 @@ pub fn Schedule(
                     comptime end_idx: usize,
                 ) void {
                     if (comptime !read_only and hasCommandsInRange(Graph, start_idx, end_idx)) {
+                        log.trace(.schedule, "Schedule.stage(.{s}): bindCommandsRange [{d}..{d})", .{
+                            sname_stage,
+                            start_idx,
+                            end_idx,
+                        });
                         const r = w.reserver();
                         inline for (start_idx..end_idx) |i| {
                             const meta = Graph.system_meta[i];
@@ -443,8 +464,20 @@ pub fn Schedule(
                     // Exclusive *World system is a full barrier; commit any earlier
                     // reservations in this stage so createEntity/destroyEntity work safely.
                     if (comptime !read_only and meta.is_exclusive) {
+                        log.debug(.schedule, "Schedule.stage(.{s}): exclusive barrier before [{d}] {s}, committing reservations", .{
+                            sname_stage,
+                            i,
+                            @typeName(System),
+                        });
                         try env.world.commitReservations();
                     }
+
+                    log.debug(.schedule, "Schedule.stage(.{s}): dispatch [{d}] {s} (exclusive={})", .{
+                        sname_stage,
+                        i,
+                        @typeName(System),
+                        meta.is_exclusive,
+                    });
 
                     var args: std.meta.ArgsTuple(@TypeOf(System.run)) = undefined;
                     inline for (meta.params, 0..) |p, pi| {
@@ -491,6 +524,11 @@ pub fn Schedule(
                     } else {
                         @call(.auto, System.run, args);
                     }
+                    log.trace(.schedule, "Schedule.stage(.{s}): finished [{d}] {s}", .{
+                        sname_stage,
+                        i,
+                        @typeName(System),
+                    });
 
                     // Re-open reservations for any command-emitting systems following
                     // this exclusive barrier within the same stage.
@@ -517,6 +555,10 @@ pub fn Schedule(
                 executor.SingleThreadRunner.run(Graph, &env, StageEnv.dispatch);
 
             if (exec_res) |_| {} else |err| {
+                log.warn(.schedule, "Schedule.stage(.{s}): aborted with error.{t}; running error cleanup", .{
+                    sname_stage,
+                    err,
+                });
                 cleanupStageOnError(Graph, stage_store, world);
                 return err;
             }
@@ -535,19 +577,39 @@ pub fn Schedule(
                         const sys_store = &stage_store.systems[i];
                         inline for (meta.params, 0..) |p, pi| {
                             if (comptime p.kind == .commands) {
-                                try world.flushCommands(&sys_store.buffers[pi]);
+                                const cmds_buf = &sys_store.buffers[pi];
+                                if (!cmds_buf.isEmpty()) {
+                                    log.debug(.schedule, "Schedule.stage(.{s}): flushing {d} commands from [{d}] {s}", .{
+                                        sname_stage,
+                                        cmds_buf.len(),
+                                        i,
+                                        @typeName(meta.system_type),
+                                    });
+                                }
+                                try world.flushCommands(cmds_buf);
                             } else if (comptime p.kind == .event_writer) {
                                 const staging = &sys_store.buffers[pi];
                                 if (!staging.isEmpty()) {
                                     const target_name = store_names[p.store_idx];
+                                    const count = staging.len();
                                     try @field(world.stores, target_name).getMut().appendSlice(world.allocator, staging.items());
                                     staging.clearRetainingCapacity();
+                                    log.debug(.schedule, "Schedule.stage(.{s}): merged {d} events from [{d}] {s} into .{s} (queue_len={d})", .{
+                                        sname_stage,
+                                        count,
+                                        i,
+                                        @typeName(meta.system_type),
+                                        target_name,
+                                        @field(world.stores, target_name).get().len(),
+                                    });
                                 }
                             }
                         }
                     }
                 }
             }
+
+            log.debug(.schedule, "Schedule.stage(.{s}): complete", .{sname_stage});
         }
 
         fn cleanupStageOnError(
@@ -557,7 +619,9 @@ pub fn Schedule(
         ) void {
             stage_store.clearAllStagingBuffers();
             if (comptime !read_only) {
-                world.commitReservations() catch {};
+                world.commitReservations() catch |commit_err| {
+                    log.err(.schedule, "Schedule.cleanupStageOnError: commitReservations failed with error.{t}", .{commit_err});
+                };
             }
         }
     };

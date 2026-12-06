@@ -49,6 +49,11 @@ pub const ConflictGraph = @import("schedule/conflict_graph.zig").ConflictGraph;
 pub const Schedule = @import("schedule/schedule.zig").Schedule;
 pub const stage = @import("schedule/schedule.zig").stage;
 
+pub const log = @import("log.zig");
+pub const LogLevel = log.Level;
+pub const LogCategory = log.Category;
+pub const LogCategorySet = log.CategorySet;
+
 test "root - exports generic mechanics without legacy wrappers or device schemas" {
     const Root = @This();
     try std.testing.expect(@hasDecl(Root, "World"));
@@ -80,6 +85,10 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
     try std.testing.expect(@hasDecl(Root, "EventWriter"));
     try std.testing.expect(@hasDecl(Root, "ThreadAffinity"));
     try std.testing.expect(@hasDecl(Root, "ConflictGraph"));
+    try std.testing.expect(@hasDecl(Root, "log"));
+    try std.testing.expect(@hasDecl(Root, "LogLevel"));
+    try std.testing.expect(@hasDecl(Root, "LogCategory"));
+    try std.testing.expect(@hasDecl(Root, "LogCategorySet"));
 
     try std.testing.expect(!@hasDecl(Root, "query"));
     try std.testing.expect(!@hasDecl(Root, "queryExclude"));
@@ -115,4 +124,5 @@ test {
     _ = @import("schedule/conflict_graph.zig");
     _ = @import("schedule/executor.zig");
     _ = @import("schedule/schedule.zig");
+    _ = @import("log.zig");
 }
