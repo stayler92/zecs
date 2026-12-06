@@ -2,7 +2,7 @@
 
 Tracked follow-up items so any new session can pick up a self-contained piece of work without re-auditing the repo.
 
-**Current baseline:** `component-storage`, `world-architecture`, `schedule-execution`, and `entities-view-and-query-removal` are all implemented and archived into [`openspec/specs/`](openspec/specs/). The core pure-data `World` + dual-backend `Schedule` + even/odd `Entities` liveness model is ready for real game consumers.
+**Current baseline:** `component-storage`, `world-architecture`, `schedule-execution`, `entities-view-and-query-removal`, and `pong-feedback-fixes` are all implemented and archived into [`openspec/specs/`](openspec/specs/). Prepared for `1.0.0` with a stabilized public `ecs` API, comptime-strippable debug logging (`ecs.log`), multi-mode CI matrix, and runnable gameplay examples.
 
 ---
 
@@ -63,16 +63,26 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
   2. Per-system pre-allocated/partitioned ID ranges vs keeping the current documented lock-free default.
 - **Key files / specs:** `src/entity/reserver.zig`, `src/schedule/conflict_graph.zig`, `src/schedule/schedule.zig`, `openspec/specs/schedule-runtime/spec.md`, `openspec/specs/entity-liveness/spec.md`.
 
+### BL-12: Parent-Child Hierarchies & Cascading Despawn
+- **Status:** YAGNI-gated
+- **Why:** Basic parent references can live in userland (`Parent { ref: EntityRef }` + `ecs.Entities`), but 2D/3D scene graphs and UI trees eventually hit two sharp edges: topological transform propagation order (`SparseSet` swap-remove scrambles dense order) and cascading child destruction on `World.destroyEntity`.
+- **Design constraint:** Full Flecs-style dynamic `(Rel, target)` relationship pair tables conflict with `zecs`'s static comptime `Stores` struct and are out of scope; any future support should stay a lightweight opt-in layer or helper over `EntityRef` + `SparseSet` + `Entities`.
+- **Key files / specs:** `src/world.zig`, `src/store/sparse_set_sort.zig`, `openspec/specs/world-data-model/spec.md`, `openspec/specs/entity-liveness/spec.md`.
+
+### BL-13: Change Detection / Dirty Tracking
+- **Status:** YAGNI-gated
+- **Why:** Tight pure-data sim loops are usually faster recomputing dense slices directly, but selective sync workloads (GPU instance buffers, spatial hashes / BVHs, UI trees, network delta compression) benefit from processing only entities whose components changed this tick.
+- **Design constraint:** `Write(T).valuesMut()` returns a raw `[]T` for zero-overhead iteration, so automatic per-element write interception would compromise core slice ergonomics. Candidate `zecs`-native shapes: documented userland ZST `Dirty` tag (`SparseSet(struct {})`), coarse store-level change ticks, or an opt-in dirty-bitset sidecar.
+- **Key files / specs:** `src/store/sparse_set.zig`, `src/schedule/access.zig`, `openspec/specs/component-storage/spec.md`, `openspec/specs/system-access/spec.md`.
+
 ---
 
 ## Priority 3 — Polish & Verification
 
 ### BL-09: Add `ReleaseFast` & Formatting Checks to CI / `build.zig`
-- **Status:** Ready
-- **Why:** Several invariants are build-mode sensitive (`SparseSet.structural_version` and `EntityReserver.active` compile to `void` in `ReleaseFast`/`ReleaseSmall`). Adding a CI matrix step for `zig build test -Doptimize=ReleaseFast`, `zig build example`, and `zig fmt --check .` prevents release-only compile regressions.
-- **Key files:** `.github/workflows/` (if present), `build.zig`.
+- **Status:** Done (in `1.0.0` prep)
+- **Outcome:** Updated `.github/workflows/ci.yml` with a dedicated `zig fmt --check .` job and a build-mode test/example matrix across `Debug`, `ReleaseSafe`, `ReleaseFast`, and `ReleaseSmall`, plus explicit `-Denable_logging=false` (Debug) and `-Denable_logging=true` (ReleaseFast) runs.
 
 ### BL-10: Gameplay-Shaped Example (`DeathSystem` + `Target` + `Commands`)
-- **Status:** Ready
-- **Why:** Existing examples (`examples/movers.zig`, `examples/render_observer.zig`) demonstrate `FullOwning` groups, `EventQueue`, `FixedClock`, and read-only `RenderSchedule`, but don't yet showcase `ecs.Entities` + `Commands` deferred spawn/destroy + safe `EntityRef` target tracking in a runnable example.
-- **Key files:** `examples/`, `build.zig`.
+- **Status:** Done (in `1.0.0` prep)
+- **Outcome:** Added `examples/combat.zig` (wired into `zig build example`) demonstrating `ecs.Entities` target dereferencing, `DeathSystem` with `*ecs.Commands(ecs.Empty)`, `LootDropSystem` with subset-typed `*ecs.Commands(LootStores)`, `EventQueue` stage handoff, ABA-safe generation recycling, and `World.clearEntities()`.

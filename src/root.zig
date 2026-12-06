@@ -11,8 +11,6 @@ pub const EntityIdType = @import("entity/constants.zig").EntityIdType;
 pub const GenerationType = @import("entity/constants.zig").GenerationType;
 pub const EntityRef = @import("entity/constants.zig").EntityRef;
 pub const EntityReserver = @import("entity/reserver.zig").EntityReserver;
-pub const isAlive = @import("entity/constants.zig").isAlive;
-pub const getComponent = @import("entity/constants.zig").getComponent;
 
 pub const StoreKind = @import("store/store_kind.zig").StoreKind;
 pub const SparseSet = @import("store/sparse_set.zig").SparseSet;
@@ -20,7 +18,6 @@ pub const Singleton = @import("store/singleton.zig").Singleton;
 
 pub const FullOwning = @import("group/group.zig").FullOwning;
 pub const FullOwningGroup = @import("group/group.zig").FullOwningGroup;
-pub const GroupState = @import("group/group.zig").GroupState;
 
 pub const Commands = @import("command/commands.zig").Commands;
 
@@ -60,13 +57,19 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
     try std.testing.expect(@hasDecl(Root, "WorldConfig"));
     try std.testing.expect(@hasDecl(Root, "Empty"));
     try std.testing.expect(@hasDecl(Root, "MergeStructs"));
+    try std.testing.expect(@hasDecl(Root, "EntityIdType"));
+    try std.testing.expect(@hasDecl(Root, "GenerationType"));
+    try std.testing.expect(@hasDecl(Root, "EntityRef"));
+    try std.testing.expect(@hasDecl(Root, "EntityReserver"));
+    try std.testing.expect(@hasDecl(Root, "StoreKind"));
     try std.testing.expect(@hasDecl(Root, "SparseSet"));
     try std.testing.expect(@hasDecl(Root, "Singleton"));
     try std.testing.expect(@hasDecl(Root, "FullOwning"));
+    try std.testing.expect(@hasDecl(Root, "FullOwningGroup"));
     try std.testing.expect(@hasDecl(Root, "Commands"));
-    try std.testing.expect(@hasDecl(Root, "EntityReserver"));
     try std.testing.expect(@hasDecl(Root, "EventQueue"));
     try std.testing.expect(@hasDecl(Root, "FixedClock"));
+    try std.testing.expect(@hasDecl(Root, "SlidingWindow"));
 
     // Schedule & system-access exports
     try std.testing.expect(@hasDecl(Root, "Schedule"));
@@ -90,6 +93,9 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
     try std.testing.expect(@hasDecl(Root, "LogCategory"));
     try std.testing.expect(@hasDecl(Root, "LogCategorySet"));
 
+    try std.testing.expect(!@hasDecl(Root, "isAlive"));
+    try std.testing.expect(!@hasDecl(Root, "getComponent"));
+    try std.testing.expect(!@hasDecl(Root, "GroupState"));
     try std.testing.expect(!@hasDecl(Root, "query"));
     try std.testing.expect(!@hasDecl(Root, "queryExclude"));
     try std.testing.expect(!@hasDecl(Root, "makeQueries"));

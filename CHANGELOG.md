@@ -3,10 +3,33 @@
 All notable changes to this project are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-Versioning follows [SemVer](https://semver.org/). **0.x is unstable**: the
-public API may change without a major bump. Pin consumers to a tag.
+Versioning follows [SemVer](https://semver.org/). Starting with `1.0.0`,
+breaking changes to the public `ecs` module require a major version bump.
+Pin consumers to a release tag.
 
 ## [Unreleased]
+
+## [1.0.0] — 2026-12-07
+
+First stable release of `zecs` for **Zig 0.17.0**.
+
+### Added
+
+- `World.clearEntities()` for OOM-safe, capacity-retaining bulk entity and `FullOwning` group resets that transition live generations from even to odd (preventing ABA aliasing of stale `EntityRef`s) while leaving `Singleton` stores intact.
+- `World.clearEventQueues()` (via `EventQueue.is_event_queue`) to clear every `Singleton(EventQueue(T))` retaining capacity without affecting non-event singletons or entity stores.
+- Comptime-strippable, runtime-level-controlled debug logging (`ecs.log`, `LogLevel`, `LogCategory`, `LogCategorySet`) with `enable_logging` and `log_level` build options, lock-free runtime level/category filtering, `std.log.scoped(.zecs)` emission, and optional `setSink(...)` callback (compiles to zero bytes in release modes by default).
+- Gameplay-shaped example `examples/combat.zig` showcasing `ecs.Entities` target dereferencing, subset-typed deferred `Commands` (`spawn` + `destroy`), `EventQueue` stage handoff, ABA-safe generation recycling, and `World.clearEntities()`.
+- Multi-mode GitHub Actions CI matrix verifying `zig fmt --check .`, unit tests, and examples across `Debug`, `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`, and `enable_logging` build option overrides.
+
+### Changed
+
+- Removed `comptimePrint` tuple indexing in `Schedule`/`access` and duplicate `analyzeSystem` passes in `ConflictGraph`, adding scaled internal `@setEvalBranchQuota` budgets so realistic multi-stage schedules (6+ stages, 16+ stores, 12+ systems) compile without caller quota workarounds.
+- Documented arrival-order ID semantics for concurrent `Commands.spawn()` across parallel systems under `runMultiThreaded` while preserving deterministic declaration-order command flushes and event merges.
+- Stabilized the `ecs` module public API under SemVer `1.0.0`.
+
+### Removed
+
+- Internal-shaped root re-exports `isAlive`, `getComponent` (which exposed `*const std.ArrayList(GenerationType)`), and `GroupState` from `src/root.zig`; use `world.isAlive`, `world.getComponent`, `ecs.Entities`, `ecs.FullOwning`, `world.groupView`, and `ecs.Group` instead.
 
 ## [0.3.0] — 2026-12-06
 
@@ -111,6 +134,7 @@ Initial extract of the raw ECS from
   an ANSI renderer. Planned for 0.2; see [docs/roadmap.md](docs/roadmap.md).
 - Renderer, game systems, templates, HUD.
 
+[1.0.0]: https://github.com/stayler92/zecs/releases/tag/1.0.0
 [0.3.0]: https://github.com/stayler92/zecs/releases/tag/0.3.0
 [0.2.0]: https://github.com/stayler92/zecs/releases/tag/0.2.0
 [0.1.3]: https://github.com/stayler92/zecs/releases/tag/0.1.3
