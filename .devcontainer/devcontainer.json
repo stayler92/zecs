@@ -40,7 +40,7 @@
       }
     },
     "codespaces": {
-      "openFiles": ["AGENTS.md", "README.md", "src/root.zig"]
+      "openFiles": ["README.md", "src/root.zig", "BACKLOG.md"]
     }
   }
 }

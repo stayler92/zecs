@@ -11,13 +11,13 @@ access views, automatic conflict-graph analysis, deterministic inter-stage
 command/event sync points, and both single-threaded and multi-threaded
 (`std.Io.Group`) Task DAG backends.
 
-**0.x is unstable.** Pin consumers to a tag, never a branch.
+Follows [SemVer](https://semver.org/) starting at **1.0.0**. Pin consumers to a release tag, never a branch.
 
 ## Install
 
 ```zig
 // build.zig.zon — after:
-//   zig fetch --save git+https://github.com/stayler92/zecs#0.3.0
+//   zig fetch --save git+https://github.com/stayler92/zecs#1.0.0
 ```
 
 ```zig
@@ -98,9 +98,11 @@ pub fn run(allocator: std.mem.Allocator) !void {
 ```
 
 Runnable examples live in [`examples/movers.zig`](examples/movers.zig) (groups,
-`EventQueue`, `FixedClock`, ST + MT schedule parity) and
+`EventQueue`, `FixedClock`, ST + MT schedule parity),
 [`examples/render_observer.zig`](examples/render_observer.zig) (separate
-fixed-step simulation + strictly read-only `*const World` render schedule):
+fixed-step simulation + strictly read-only `*const World` render schedule), and
+[`examples/combat.zig`](examples/combat.zig) (`ecs.Entities` target tracking,
+subset-typed deferred `Commands`, ABA-safe recycling, and `World.clearEntities()`):
 
 ```sh
 zig version        # 0.17.0
@@ -162,8 +164,9 @@ ecs.log.setCategories(.{ .group = true, .commands = true, .schedule = true });
 
 ## Versioning
 
-- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`0.3.0`).
-- `zig fetch --save git+https://github.com/stayler92/zecs#0.3.0`
+- Follows [SemVer](https://semver.org/) starting at `1.0.0`.
+- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`1.0.0`).
+- `zig fetch --save git+https://github.com/stayler92/zecs#1.0.0`
 - Do not pin `main` / `develop`.
 
 ## License

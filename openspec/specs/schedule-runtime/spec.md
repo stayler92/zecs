@@ -30,7 +30,7 @@ Defines the comptime `ConflictGraph` dependency analyzer, multi-stage `Schedule(
 - **THEN** the resolved stages, dependency edges, and topological levels are available without running the schedule
 
 ### Requirement: Multi-stage Schedule with deterministic inter-stage sync points
-`Schedule(World, RunCtx, Stages)` SHALL execute stages sequentially and run a sync point after each stage that commits atomic entity reservations, flushes all per-system `Commands` buffers in strict system declaration order, and merges all per-system `EventWriter` buffers into their corresponding `World` `EventQueue(T)` singletons in strict system declaration order.
+`Schedule(World, RunCtx, Stages)` SHALL execute stages sequentially and run a sync point after each stage that commits atomic entity reservations, flushes all per-system `Commands` buffers in strict system declaration order, and merges all per-system `EventWriter` buffers into their corresponding `World` `EventQueue(T)` singletons in strict system declaration order. Concurrent `Commands.spawn()` IDs reflect thread arrival order while flush and merge order stay deterministic.
 
 #### Scenario: Entities spawned in stage 1 are visible and group-packed in stage 2
 - **WHEN** Stage 1 contains a spawner emitting `cmd.spawn()` + `cmd.add(e, .pos, ...)` + `cmd.add(e, .vel, ...)` and Stage 2 reads `Group(.movers, .{ .pos = ecs.Read(Position), .vel = ecs.Read(Velocity) })`
@@ -43,6 +43,10 @@ Defines the comptime `ConflictGraph` dependency analyzer, multi-stage `Schedule(
 #### Scenario: Per-system command and event buffers reuse capacity across runs
 - **WHEN** a `Schedule` is executed repeatedly across many ticks and then deinitialized via `deinit()`
 - **THEN** per-system staging buffers retain capacity across ticks via `clearRetainingCapacity()` and release all heap memory on `deinit()` with zero leaks
+
+#### Scenario: Parallel Commands.spawn() flushes in declaration order with unique live EntityRefs
+- **WHEN** Stage 1 runs two non-conflicting systems concurrently under `runMultiThreaded`, each calling `cmds.spawn()` and adding components
+- **THEN** every spawned `EntityRef` is unique and alive after the sync point, and command buffers flush in strict system declaration order (even though the numeric IDs assigned by the lock-free reserver may differ between single-threaded and multi-threaded runs)
 
 ### Requirement: Encapsulated single-threaded execution backend
 `Schedule.runSingleThreaded(&world, ctx)` SHALL execute every stage's systems sequentially in declaration order using the same comptime `ConflictGraph` contract, with zero thread creation, zero atomic synchronization overhead, and no `std.Io` dependency.
@@ -72,3 +76,10 @@ Multiple independent `Schedule` types (such as `FixedSim`, `FrameUpdate`, and re
 #### Scenario: Fixed simulation schedule and read-only render schedule share one World
 - **WHEN** an application drives `FixedSim` via `FixedClock` (single- or multi-threaded) and invokes a separate `RenderSchedule(MyWorld, RenderCtx, ...)` passing `&frame` and `clock.alpha()`
 - **THEN** both schedules operate cleanly over the same `World`, `RenderSchedule` compiles with strictly read-only views over simulation stores, and a headless target can compile `FixedSim` without referencing `RenderSchedule`
+
+### Requirement: Comptime branch-quota scalability for multi-stage schedules
+`Schedule(World, RunCtx, Stages)`, `Schedule.init`, `ConflictGraph`, and `formatPlan()` SHALL compile cleanly for realistic multi-stage, multi-store game worlds (including 6+ stages, 16+ stores, and 12+ systems) without requiring callers to wrap schedule declarations in `@setEvalBranchQuota` or hitting runtime-method comptime branch limits.
+
+#### Scenario: Multi-stage schedule with 6+ stages and 16+ stores compiles without caller quota workarounds
+- **WHEN** a consumer declares a `Schedule` with at least 6 stages, 16 stores (including `SparseSet`, `Singleton`, `EventQueue`, and `FullOwning` groups), and 12+ systems, and calls `Schedule.init(allocator)`, `formatPlan()`, `runSingleThreaded`, and `runMultiThreaded` without any `@setEvalBranchQuota` at the call site
+- **THEN** compilation succeeds cleanly and all stages execute with zero leaks

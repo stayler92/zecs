@@ -3,19 +3,38 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['*']
   pull_request:
 
 jobs:
-  test:
+  format:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Format
+      - name: Format check
         run: zig fmt --check .
-      - name: Test
-        run: zig build test
-      - name: Example
-        run: zig build example
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: [Debug, ReleaseSafe, ReleaseFast, ReleaseSmall]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Unit tests (${{ matrix.optimize }})
+        run: zig build test -Doptimize=${{ matrix.optimize }}
+      - name: Examples (${{ matrix.optimize }})
+        run: zig build example -Doptimize=${{ matrix.optimize }}
+      - name: Unit tests (Debug, logging stripped)
+        if: matrix.optimize == 'Debug'
+        run: zig build test -Doptimize=Debug -Denable_logging=false
+      - name: Unit tests (ReleaseFast, logging enabled)
+        if: matrix.optimize == 'ReleaseFast'
+        run: zig build test -Doptimize=ReleaseFast -Denable_logging=true
