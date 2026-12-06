@@ -4,6 +4,7 @@ const constants = @import("constants.zig");
 const EntityIdType = constants.EntityIdType;
 const GenerationType = constants.GenerationType;
 const EntityRef = constants.EntityRef;
+const log = @import("../log.zig");
 
 /// Lock-free atomic entity ID reserver for deferred `Commands.spawn()`.
 ///
@@ -43,6 +44,10 @@ pub const EntityReserver = struct {
         self.recycled_cursor.store(recycled.len, .release);
         self.next_entity.store(next_entity, .release);
         if (comptime builtin.mode.runtimeSafety()) self.active = true;
+        log.trace(.entity, "EntityReserver.begin: recycled={d}, next_entity={d}", .{
+            recycled.len,
+            next_entity,
+        });
     }
 
     /// Lock-free atomic reservation of one `EntityRef`. Safe to call concurrently
@@ -63,16 +68,22 @@ pub const EntityReserver = struct {
                 const id = self.recycled[cur - 1];
                 const g = self.generations[id];
                 std.debug.assert((g & 1) == 1);
-                return .{ .id = id, .gen = g +% 1 };
+                const next_gen = g +% 1;
+                log.trace(.entity, "EntityReserver.reserve: recycled id={d} gen={d}", .{ id, next_gen });
+                return .{ .id = id, .gen = next_gen };
             }
         }
 
         var next = self.next_entity.load(.acquire);
         while (true) {
-            if (next >= std.math.maxInt(EntityIdType)) return error.TooManyEntities;
+            if (next >= std.math.maxInt(EntityIdType)) {
+                log.warn(.entity, "EntityReserver.reserve: entity limit reached ({d})", .{next});
+                return error.TooManyEntities;
+            }
             if (self.next_entity.cmpxchgWeak(next, next + 1, .acq_rel, .acquire)) |updated| {
                 next = updated;
             } else {
+                log.trace(.entity, "EntityReserver.reserve: fresh id={d} gen=0", .{next});
                 return .{ .id = next, .gen = 0 };
             }
         }
@@ -90,6 +101,7 @@ pub const EntityReserver = struct {
         const new_recycled_len = self.recycled_cursor.load(.acquire);
         const new_next = self.next_entity.load(.acquire);
         const old_next = next_entity.*;
+        const reused = recycled.items.len - new_recycled_len;
         std.debug.assert(new_recycled_len <= recycled.items.len);
         std.debug.assert(new_next >= old_next);
 
@@ -109,6 +121,11 @@ pub const EntityReserver = struct {
         self.recycled = &.{};
         self.generations = &.{};
         if (comptime builtin.mode.runtimeSafety()) self.active = false;
+        log.trace(.entity, "EntityReserver.commit: reused={d}, fresh={d}, next_entity={d}", .{
+            reused,
+            extra,
+            new_next,
+        });
     }
 };
 

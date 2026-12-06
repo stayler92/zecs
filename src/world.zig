@@ -10,6 +10,7 @@ pub const EntityRef = constants.EntityRef;
 pub const EntityReserver = @import("entity/reserver.zig").EntityReserver;
 const commands_mod = @import("command/commands.zig");
 const group_mod = @import("group/group.zig");
+const log = @import("log.zig");
 
 /// Shared zero-field struct. Used as the default `WorldConfig.groups` and for
 /// `Commands(Empty)` (spawn/destroy-only command buffers).
@@ -84,6 +85,7 @@ pub fn World(comptime config: WorldConfig) type {
     comptime group_mod.validateGroups(Stores, Groups);
 
     const stores_info = @typeInfo(Stores).@"struct";
+    const group_count = @typeInfo(Groups).@"struct".field_names.len;
     const State = group_mod.GroupState(Stores, Groups);
 
     return struct {
@@ -115,6 +117,10 @@ pub fn World(comptime config: WorldConfig) type {
                     .singleton => FType.init(allocator),
                 };
             }
+            log.info(.world, "World.init: {d} stores, {d} groups", .{
+                stores_info.field_names.len,
+                group_count,
+            });
             return .{
                 .stores = stores,
                 .groups = .{},
@@ -128,10 +134,57 @@ pub fn World(comptime config: WorldConfig) type {
         }
 
         pub fn deinit(self: *Self) void {
+            log.info(.world, "World.deinit: next_entity={d}, recycled={d}", .{
+                self.next_entity,
+                self.recycled.items.len,
+            });
             self.recycled.deinit(self.allocator);
             self.generations.deinit(self.allocator);
             inline for (stores_info.field_names) |fname| {
                 @field(self.stores, fname).deinit(self.allocator);
+            }
+        }
+
+        fn logStaleEntity(
+            self: *const Self,
+            comptime op_name: []const u8,
+            entity_ref: EntityRef,
+        ) void {
+            if (!log.isEnabled(.warn, .world)) return;
+            const gens = self.generations.items;
+            if (entity_ref.id >= gens.len) {
+                const reason = if (self.reservations_active) "uncommitted_or_out_of_bounds" else "out_of_bounds";
+                log.warn(.world, "{s}: stale entity id={d} gen={d} ({s}, next_entity={d})", .{
+                    op_name,
+                    entity_ref.id,
+                    entity_ref.gen,
+                    reason,
+                    gens.len,
+                });
+            } else if ((entity_ref.gen & 1) == 1) {
+                log.warn(.world, "{s}: stale entity id={d} gen={d} (odd_dead_handle, current_gen={d})", .{
+                    op_name,
+                    entity_ref.id,
+                    entity_ref.gen,
+                    gens[entity_ref.id],
+                });
+            } else {
+                const cur = gens[entity_ref.id];
+                if ((cur & 1) == 1) {
+                    log.warn(.world, "{s}: stale entity id={d} gen={d} (destroyed, current_gen={d})", .{
+                        op_name,
+                        entity_ref.id,
+                        entity_ref.gen,
+                        cur,
+                    });
+                } else {
+                    log.warn(.world, "{s}: stale entity id={d} gen={d} (recycled_aba, current_gen={d})", .{
+                        op_name,
+                        entity_ref.id,
+                        entity_ref.gen,
+                        cur,
+                    });
+                }
             }
         }
 
@@ -147,12 +200,25 @@ pub fn World(comptime config: WorldConfig) type {
                 const id = self.recycled.pop().?;
                 std.debug.assert((self.generations.items[id] & 1) == 1);
                 self.generations.items[id] +%= 1;
-                return .{ .id = id, .gen = self.generations.items[id] };
+                const gen = self.generations.items[id];
+                log.debug(.world, "World.createEntity: reused id={d} gen={d} (recycled_remaining={d})", .{
+                    id,
+                    gen,
+                    self.recycled.items.len,
+                });
+                return .{ .id = id, .gen = gen };
             }
-            if (self.next_entity >= std.math.maxInt(EntityIdType)) return error.TooManyEntities;
+            if (self.next_entity >= std.math.maxInt(EntityIdType)) {
+                log.warn(.world, "World.createEntity: entity limit reached ({d})", .{self.next_entity});
+                return error.TooManyEntities;
+            }
             const id = self.next_entity;
             self.next_entity += 1;
             try self.generations.append(self.allocator, 0);
+            log.debug(.world, "World.createEntity: fresh id={d} gen=0 (next_entity={d})", .{
+                id,
+                self.next_entity,
+            });
             return .{ .id = id, .gen = 0 };
         }
 
@@ -161,12 +227,21 @@ pub fn World(comptime config: WorldConfig) type {
         /// Idempotent on stale refs.
         pub fn destroyEntity(self: *Self, ref_to_destroy: EntityRef) !void {
             std.debug.assert(!self.reservations_active);
-            if (!self.isAlive(ref_to_destroy)) return;
+            if (!self.isAlive(ref_to_destroy)) {
+                self.logStaleEntity("World.destroyEntity", ref_to_destroy);
+                return;
+            }
             try self.recycled.ensureUnusedCapacity(self.allocator, 1);
             self.clearEntityComponents(ref_to_destroy.id);
             std.debug.assert((self.generations.items[ref_to_destroy.id] & 1) == 0);
             self.generations.items[ref_to_destroy.id] +%= 1;
             self.recycled.appendAssumeCapacity(ref_to_destroy.id);
+            log.debug(.world, "World.destroyEntity: destroyed id={d} gen={d}->{d} (recycled={d})", .{
+                ref_to_destroy.id,
+                ref_to_destroy.gen,
+                self.generations.items[ref_to_destroy.id],
+                self.recycled.items.len,
+            });
         }
 
         /// Destroy all live entities in O(next_entity + stores) time:
@@ -190,24 +265,36 @@ pub fn World(comptime config: WorldConfig) type {
             self.groups.resetAll(&self.stores);
 
             self.recycled.clearRetainingCapacity();
+            var cleared_live: usize = 0;
             var remaining: usize = total;
             while (remaining > 0) {
                 remaining -= 1;
                 const id: EntityIdType = @intCast(remaining);
                 if ((self.generations.items[id] & 1) == 0) {
                     self.generations.items[id] +%= 1;
+                    cleared_live += 1;
                 }
                 self.recycled.appendAssumeCapacity(id);
             }
+            log.info(.world, "World.clearEntities: destroyed {d} live entities ({d} total recycled)", .{
+                cleared_live,
+                total,
+            });
         }
 
         /// Clear every `Singleton(EventQueue(T))` store on `World` retaining capacity.
         /// Non-event `Singleton` resources and `.entity_store` stores are untouched.
         pub fn clearEventQueues(self: *Self) void {
+            var total_cleared: usize = 0;
             inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
                 if (comptime FType.store_kind == StoreKind.singleton and isEventQueueType(FType.Elem)) {
-                    @field(self.stores, fname).getMut().clearRetainingCapacity();
+                    const q = @field(self.stores, fname).getMut();
+                    total_cleared += q.len();
+                    q.clearRetainingCapacity();
                 }
+            }
+            if (total_cleared > 0) {
+                log.debug(.world, "World.clearEventQueues: cleared {d} queued events", .{total_cleared});
             }
         }
 
@@ -229,6 +316,10 @@ pub fn World(comptime config: WorldConfig) type {
         /// return the `*EntityReserver` handle for concurrent `Commands.spawn()`.
         pub fn beginReservations(self: *Self) *EntityReserver {
             if (!self.reservations_active) {
+                log.debug(.world, "World.beginReservations: next_entity={d}, recycled={d}", .{
+                    self.next_entity,
+                    self.recycled.items.len,
+                });
                 self.reserver_state.begin(self.recycled.items, self.generations.items, self.next_entity);
                 self.reservations_active = true;
             }
@@ -248,6 +339,8 @@ pub fn World(comptime config: WorldConfig) type {
         /// Commit all outstanding atomic entity reservations into `World`.
         pub fn commitReservations(self: *Self) std.mem.Allocator.Error!void {
             if (!self.reservations_active) return;
+            const old_next = self.next_entity;
+            const old_recycled = self.recycled.items.len;
             try self.reserver_state.commit(
                 self.allocator,
                 &self.recycled,
@@ -255,6 +348,12 @@ pub fn World(comptime config: WorldConfig) type {
                 &self.next_entity,
             );
             self.reservations_active = false;
+            log.debug(.world, "World.commitReservations: next_entity={d}->{d}, recycled={d}->{d}", .{
+                old_next,
+                self.next_entity,
+                old_recycled,
+                self.recycled.items.len,
+            });
         }
 
         // -------------------------------------------------------------------
@@ -287,7 +386,11 @@ pub fn World(comptime config: WorldConfig) type {
             comptime field: anytype,
             value: @FieldType(Stores, resolveEntityStoreField(field)).Elem,
         ) !void {
-            if (!self.isAlive(entity_ref)) return error.StaleEntity;
+            const name = comptime resolveEntityStoreField(field);
+            if (!self.isAlive(entity_ref)) {
+                self.logStaleEntity("World.addComponent(." ++ name ++ ")", entity_ref);
+                return error.StaleEntity;
+            }
             try self.insertEntityComponent(entity_ref.id, field, value);
         }
 
@@ -299,7 +402,10 @@ pub fn World(comptime config: WorldConfig) type {
             comptime field: anytype,
         ) void {
             const name = comptime resolveEntityStoreField(field);
-            if (!self.isAlive(entity_ref)) return;
+            if (!self.isAlive(entity_ref)) {
+                self.logStaleEntity("World.removeComponent(." ++ name ++ ")", entity_ref);
+                return;
+            }
             self.removeEntityComponentByName(entity_ref.id, name);
         }
 
@@ -346,6 +452,7 @@ pub fn World(comptime config: WorldConfig) type {
             comptime name: []const u8,
             value: @FieldType(Stores, name).Elem,
         ) !void {
+            log.trace(.world, "World.insertComponent(.{s}): entity={d}", .{ name, id });
             try @field(self.stores, name).insert(self.allocator, id, value);
             if (comptime group_mod.findGroupForField(Groups, name)) |gi| {
                 self.groups.packEntity(&self.stores, gi, name, id);
@@ -359,10 +466,16 @@ pub fn World(comptime config: WorldConfig) type {
         ) void {
             if (comptime group_mod.findGroupForField(Groups, name)) |gi| {
                 self.groups.unpackEntity(&self.stores, gi, name, id);
-                _ = @field(self.stores, name).remove(id);
+                const removed = @field(self.stores, name).remove(id);
                 self.groups.recordGroupVersions(&self.stores, gi);
+                if (removed) {
+                    log.trace(.world, "World.removeComponent(.{s}): removed entity={d}", .{ name, id });
+                }
             } else {
-                _ = @field(self.stores, name).remove(id);
+                const removed = @field(self.stores, name).remove(id);
+                if (removed) {
+                    log.trace(.world, "World.removeComponent(.{s}): removed entity={d}", .{ name, id });
+                }
             }
         }
 
@@ -382,12 +495,28 @@ pub fn World(comptime config: WorldConfig) type {
 
             try self.commitReservations();
 
+            if (cmds.ops.items.len > 0) {
+                log.debug(.world, "World.flushCommands: replaying {d} ops ({d} payload bytes)", .{
+                    cmds.ops.items.len,
+                    cmds.payload.items.len,
+                });
+            }
+
             const sub_info = @typeInfo(CmdsType.StoresType).@"struct";
             for (cmds.ops.items) |op| {
                 switch (op.kind) {
-                    .destroy => try self.destroyEntity(op.entity),
+                    .destroy => {
+                        log.trace(.world, "World.flushCommands: replay .destroy id={d} gen={d}", .{
+                            op.entity.id,
+                            op.entity.gen,
+                        });
+                        try self.destroyEntity(op.entity);
+                    },
                     .add => {
-                        if (!self.isAlive(op.entity)) continue;
+                        if (!self.isAlive(op.entity)) {
+                            self.logStaleEntity("World.flushCommands(.add)", op.entity);
+                            continue;
+                        }
                         dispatch_add: {
                             inline for (sub_info.field_names, sub_info.field_types, 0..) |fname, FType, idx| {
                                 if (comptime FType.store_kind == StoreKind.entity_store) {
@@ -398,6 +527,11 @@ pub fn World(comptime config: WorldConfig) type {
                                             const bytes = cmds.payload.items[op.payload_offset .. op.payload_offset + @sizeOf(Elem)];
                                             @memcpy(std.mem.asBytes(&val), bytes);
                                         }
+                                        log.trace(.world, "World.flushCommands: replay .add(.{s}) id={d} gen={d}", .{
+                                            fname,
+                                            op.entity.id,
+                                            op.entity.gen,
+                                        });
                                         try self.insertEntityComponentByName(op.entity.id, fname, val);
                                         break :dispatch_add;
                                     }
@@ -406,11 +540,19 @@ pub fn World(comptime config: WorldConfig) type {
                         }
                     },
                     .remove => {
-                        if (!self.isAlive(op.entity)) continue;
+                        if (!self.isAlive(op.entity)) {
+                            self.logStaleEntity("World.flushCommands(.remove)", op.entity);
+                            continue;
+                        }
                         dispatch_remove: {
                             inline for (sub_info.field_names, sub_info.field_types, 0..) |fname, FType, idx| {
                                 if (comptime FType.store_kind == StoreKind.entity_store) {
                                     if (op.field_idx == idx) {
+                                        log.trace(.world, "World.flushCommands: replay .remove(.{s}) id={d} gen={d}", .{
+                                            fname,
+                                            op.entity.id,
+                                            op.entity.gen,
+                                        });
                                         self.removeEntityComponentByName(op.entity.id, fname);
                                         break :dispatch_remove;
                                     }
@@ -459,12 +601,15 @@ pub fn World(comptime config: WorldConfig) type {
             const gi = comptime group_mod.findGroupIndexByName(Groups, name) orelse {
                 @compileError("clearGroup: unknown group '" ++ name ++ "'");
             };
+            const prev_size = self.groups.groupSizePtr(gi).*;
             self.groups.clearGroup(&self.stores, gi);
+            log.info(.world, "World.clearGroup(.{s}): cleared (prev_size={d})", .{ name, prev_size });
         }
 
         /// Reconcile all `FullOwning` groups in linear time after intentional
         /// bulk raw `SparseSet` loads (e.g. deserialization / level load).
         pub fn syncGroups(self: *Self) void {
+            log.info(.world, "World.syncGroups: reconciling {d} groups", .{group_count});
             self.groups.syncAll(&self.stores);
         }
     };

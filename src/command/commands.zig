@@ -3,6 +3,7 @@ const constants = @import("../entity/constants.zig");
 const EntityRef = constants.EntityRef;
 const EntityReserver = @import("../entity/reserver.zig").EntityReserver;
 const StoreKind = @import("../store/store_kind.zig").StoreKind;
+const log = @import("../log.zig");
 
 pub const OpKind = enum(u8) {
     destroy,
@@ -118,8 +119,12 @@ pub fn Commands(comptime SubsetStores: type) type {
         }
 
         pub fn clearRetainingCapacity(self: *Self) void {
+            const prev_ops = self.ops.items.len;
             self.ops.clearRetainingCapacity();
             self.payload.clearRetainingCapacity();
+            if (prev_ops > 0) {
+                log.trace(.commands, "Commands.clearRetainingCapacity: cleared {d} ops", .{prev_ops});
+            }
         }
 
         pub fn len(self: *const Self) usize {
@@ -133,13 +138,17 @@ pub fn Commands(comptime SubsetStores: type) type {
         /// Reserve a real `EntityRef` immediately via the bound lock-free `EntityReserver`.
         pub fn spawn(self: *Self) error{TooManyEntities}!EntityRef {
             const r = self.reserver orelse @panic("Commands.spawn called without a bound EntityReserver; call cmds.bindReserver(world.reserver())");
-            return r.reserve();
+            const ref = try r.reserve();
+            log.trace(.commands, "Commands.spawn: reserved id={d} gen={d}", .{ ref.id, ref.gen });
+            return ref;
         }
 
         /// Reserve a real `EntityRef` immediately using an explicit `*EntityReserver`.
         pub fn spawnWith(self: *Self, reserver: *EntityReserver) error{TooManyEntities}!EntityRef {
             _ = self;
-            return reserver.reserve();
+            const ref = try reserver.reserve();
+            log.trace(.commands, "Commands.spawnWith: reserved id={d} gen={d}", .{ ref.id, ref.gen });
+            return ref;
         }
 
         /// Enqueue entity destruction. Applied in emission order during `flushCommands`.
@@ -150,6 +159,11 @@ pub fn Commands(comptime SubsetStores: type) type {
                 .field_idx = 0,
                 .entity = ref,
                 .payload_offset = 0,
+            });
+            log.trace(.commands, "Commands.destroy: queued id={d} gen={d} (ops={d})", .{
+                ref.id,
+                ref.gen,
+                self.ops.items.len,
             });
         }
 
@@ -200,6 +214,13 @@ pub fn Commands(comptime SubsetStores: type) type {
                 .entity = ref,
                 .payload_offset = offset,
             });
+            log.trace(.commands, "Commands.add(.{s}): queued id={d} gen={d} ({d}B, ops={d})", .{
+                @tagName(field),
+                ref.id,
+                ref.gen,
+                size,
+                self.ops.items.len,
+            });
         }
 
         /// Enqueue a deferred component removal for `ref`.
@@ -215,6 +236,12 @@ pub fn Commands(comptime SubsetStores: type) type {
                 .field_idx = field_idx,
                 .entity = ref,
                 .payload_offset = 0,
+            });
+            log.trace(.commands, "Commands.remove(.{s}): queued id={d} gen={d} (ops={d})", .{
+                @tagName(field),
+                ref.id,
+                ref.gen,
+                self.ops.items.len,
             });
         }
     };

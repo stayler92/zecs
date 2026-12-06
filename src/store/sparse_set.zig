@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const EntityIdType = @import("../entity/constants.zig").EntityIdType;
 pub const StoreKind = @import("store_kind.zig").StoreKind;
+const log = @import("../log.zig");
 
 /// Unmanaged paged sparse set mapping dense, recycled `EntityIdType` keys to
 /// tightly packed Structure-of-Arrays dense storage.
@@ -129,7 +130,10 @@ pub fn SparseSet(comptime T: type) type {
             entity_id: EntityIdType,
             value: T,
         ) error{ OutOfMemory, InvalidEntityId }!void {
-            if (entity_id == EMPTY) return error.InvalidEntityId;
+            if (entity_id == EMPTY) {
+                log.warn(.store, "SparseSet({s}).insert: rejected reserved EMPTY entity id", .{@typeName(T)});
+                return error.InvalidEntityId;
+            }
 
             const page_idx: usize = @intCast(entity_id >> PAGE_SHIFT);
             const offset: usize = @intCast(entity_id & PAGE_MASK);
@@ -140,6 +144,11 @@ pub fn SparseSet(comptime T: type) type {
                     const existing = page[offset];
                     if (existing != EMPTY) {
                         if (!is_zst) self.values_storage.items[@intCast(existing)] = value;
+                        log.trace(.store, "SparseSet({s}).insert: overwrite entity={d} dense_idx={d}", .{
+                            @typeName(T),
+                            entity_id,
+                            existing,
+                        });
                         return;
                     }
                 }
@@ -173,6 +182,11 @@ pub fn SparseSet(comptime T: type) type {
             }
             if (new_page) |p| {
                 self.pages.items[page_idx] = p;
+                log.trace(.store, "SparseSet({s}).insert: allocated sparse page {d} (dir_len={d})", .{
+                    @typeName(T),
+                    page_idx,
+                    self.pages.items.len,
+                });
             }
 
             const dense_idx: EntityIdType = @intCast(self.entity_ids.items.len);
@@ -180,6 +194,12 @@ pub fn SparseSet(comptime T: type) type {
             if (!is_zst) self.values_storage.appendAssumeCapacity(value);
             self.pages.items[page_idx].?[offset] = dense_idx;
             self.bumpVersion();
+            log.trace(.store, "SparseSet({s}).insert: added entity={d} dense_idx={d} (count={d})", .{
+                @typeName(T),
+                entity_id,
+                dense_idx,
+                self.entity_ids.items.len,
+            });
         }
 
         /// O(1) swap-remove. Does not allocate. Returns true if removed, false if absent.
@@ -188,15 +208,33 @@ pub fn SparseSet(comptime T: type) type {
             self.sparseSlotPtr(entity_id).* = EMPTY;
 
             const last = self.entity_ids.items.len - 1;
+            var swapped_eid: ?EntityIdType = null;
             if (idx != last) {
                 const last_eid = self.entity_ids.items[last];
                 self.entity_ids.items[idx] = last_eid;
                 if (!is_zst) self.values_storage.items[idx] = self.values_storage.items[last];
                 self.sparseSlotPtr(last_eid).* = @intCast(idx);
+                swapped_eid = last_eid;
             }
             _ = self.entity_ids.pop();
             if (!is_zst) _ = self.values_storage.pop();
             self.bumpVersion();
+            if (swapped_eid) |tail_eid| {
+                log.trace(.store, "SparseSet({s}).remove: entity={d} idx={d} swapped_tail={d} (count={d})", .{
+                    @typeName(T),
+                    entity_id,
+                    idx,
+                    tail_eid,
+                    self.entity_ids.items.len,
+                });
+            } else {
+                log.trace(.store, "SparseSet({s}).remove: entity={d} idx={d} (tail pop, count={d})", .{
+                    @typeName(T),
+                    entity_id,
+                    idx,
+                    self.entity_ids.items.len,
+                });
+            }
             return true;
         }
 
@@ -221,20 +259,37 @@ pub fn SparseSet(comptime T: type) type {
             self.sparseSlotPtr(eid_i).* = @intCast(j);
             self.sparseSlotPtr(eid_j).* = @intCast(i);
             self.bumpVersion();
+            log.trace(.store, "SparseSet({s}).swapDense: [{d}](e={d}) <-> [{d}](e={d})", .{
+                @typeName(T),
+                i,
+                eid_i,
+                j,
+                eid_j,
+            });
         }
 
         /// Bulk clear in O(count) time, retaining dense capacity and allocated sparse pages.
         pub fn clearRetainingCapacity(self: *Self) void {
+            const prev_count = self.entity_ids.items.len;
             for (self.entity_ids.items) |eid| {
                 self.sparseSlotPtr(eid).* = EMPTY;
             }
             self.entity_ids.clearRetainingCapacity();
             if (!is_zst) self.values_storage.clearRetainingCapacity();
             self.bumpVersion();
+            if (prev_count > 0) {
+                log.trace(.store, "SparseSet({s}).clearRetainingCapacity: cleared={d} (retained_cap={d})", .{
+                    @typeName(T),
+                    prev_count,
+                    self.entity_ids.capacity,
+                });
+            }
         }
 
         /// Release all sparse and dense heap memory, resetting the store to empty.
         pub fn clearAndFree(self: *Self, allocator: std.mem.Allocator) void {
+            const prev_count = self.entity_ids.items.len;
+            const prev_pages = self.pages.items.len;
             for (self.pages.items) |maybe_page| {
                 if (maybe_page) |page| allocator.destroy(page);
             }
@@ -242,6 +297,11 @@ pub fn SparseSet(comptime T: type) type {
             self.entity_ids.clearAndFree(allocator);
             if (!is_zst) self.values_storage.clearAndFree(allocator);
             self.bumpVersion();
+            log.trace(.store, "SparseSet({s}).clearAndFree: cleared={d}, freed_dir_pages={d}", .{
+                @typeName(T),
+                prev_count,
+                prev_pages,
+            });
         }
 
         inline fn sparseSlotPtr(self: *Self, entity_id: EntityIdType) *EntityIdType {

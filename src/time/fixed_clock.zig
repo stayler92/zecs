@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig");
 
 /// Pure-logic fixed-timestep accumulator with debt clamping and render interpolation `alpha`.
 ///
@@ -33,7 +34,10 @@ pub const FixedClock = struct {
     /// Non-positive or NaN deltas are ignored safely.
     pub fn accumulate(self: *FixedClock, dt: f32) void {
         self.last_dropped = 0.0;
-        if (!(dt > 0.0)) return; // rejects <= 0 and NaN
+        if (!(dt > 0.0)) {
+            log.trace(.clock, "FixedClock.accumulate: ignored non-positive/NaN dt={d}", .{dt});
+            return; // rejects <= 0 and NaN
+        }
 
         const step_f64: f64 = self.step_dt;
         const max_debt: f64 = step_f64 * @as(f64, @floatFromInt(self.max_steps));
@@ -41,8 +45,18 @@ pub const FixedClock = struct {
         if (next > max_debt) {
             self.last_dropped = @floatCast(next - max_debt);
             self.accumulator = max_debt;
+            log.warn(.clock, "FixedClock.accumulate: clamped dt={d:.4}s, dropped={d:.4}s (max_steps={d}, step_dt={d:.4}s)", .{
+                dt,
+                self.last_dropped,
+                self.max_steps,
+                self.step_dt,
+            });
         } else {
             self.accumulator = next;
+            log.trace(.clock, "FixedClock.accumulate: dt={d:.4}s, accumulator={d:.4}s", .{
+                dt,
+                self.accumulator,
+            });
         }
     }
 
@@ -52,6 +66,10 @@ pub const FixedClock = struct {
         if (self.accumulator >= step_f64) {
             self.accumulator -= step_f64;
             if (self.accumulator < 0.0) self.accumulator = 0.0;
+            log.trace(.clock, "FixedClock.step: consumed {d:.4}s (remaining={d:.4}s)", .{
+                self.step_dt,
+                self.accumulator,
+            });
             return true;
         }
         return false;
@@ -67,6 +85,7 @@ pub const FixedClock = struct {
 
     /// Reset accumulated time and last-dropped metric to zero.
     pub fn reset(self: *FixedClock) void {
+        log.trace(.clock, "FixedClock.reset: cleared accumulator={d:.4}s", .{self.accumulator});
         self.accumulator = 0.0;
         self.last_dropped = 0.0;
     }
