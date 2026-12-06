@@ -3,14 +3,13 @@
 A comptime [entity-component-system](https://en.wikipedia.org/wiki/Entity_component_system)
 library for [Zig](https://ziglang.org/) 0.17.
 
-Entities are numeric IDs with generation counters. Components are plain data
-in typed, contiguous arrays. Systems are concrete structs whose `update(dt)`
-is called in declaration order. Storage is a sparse set; optional EnTT-style
-**full-owning groups** pack the intersection of several stores into an
-aligned dense prefix.
-
-Extracted from [IdleGenerator](https://github.com/stayler92/IdleGenerator).
-IdleGenerator still vendors its own copy; a consume PR is a follow-up.
+`World` is pure, unpinned columnar data: generational `EntityRef` handles
+(even = alive, odd = dead/recycled), unmanaged paged `SparseSet(T)` stores,
+`Singleton(T)` resources, and hook-free EnTT-style **full-owning groups**.
+Execution is handled separately by comptime-verified `Schedule`s with typed
+access views, automatic conflict-graph analysis, deterministic inter-stage
+command/event sync points, and both single-threaded and multi-threaded
+(`std.Io.Group`) Task DAG backends.
 
 **0.x is unstable.** Pin consumers to a tag, never a branch.
 
@@ -38,60 +37,75 @@ The package name is `zecs`. The module you import is `ecs`.
 
 Requires **Zig 0.17.0**.
 
-## Codespaces
-
-This repo has a GitHub Codespaces / Dev Containers workspace:
-
-- Ubuntu base image
-- Zig **0.17.0** + ZLS when a matching release exists
-- Grok Build CLI (`grok`)
-- `ziglang.vscode-zig`
-
-[Open in Codespaces](https://codespaces.new/stayler92/zecs?quickstart=1)
-
-Before the first launch, add a Codespaces secret named `XAI_API_KEY` (account
-or repo). If the secret is missing, run `grok login --device-auth` in the
-terminal. If creation fails with `CS_NET_01`, drop VPN/proxy or use another
-network; local Dev Containers is the fallback.
-
-Once the terminal is up:
-
-```sh
-zig version                 # 0.17.0
-zig fmt --check .
-zig build test
-zig build example
-```
-
-Agent instructions live in [`AGENTS.md`](AGENTS.md).
-
 ## Quick start
 
 ```zig
+const std = @import("std");
+const ecs = @import("ecs");
+
+const Position = struct { x: f32, y: f32 };
+const Velocity = struct { dx: f32, dy: f32 };
+const SimCtx = struct { dt: f32 };
+
 const Stores = struct {
     pos: ecs.SparseSet(Position),
     vel: ecs.SparseSet(Velocity),
 };
-const Systems = struct { move: MoveSystem };
-const World = ecs.World(Stores, Systems);
+const Groups = struct {
+    movers: ecs.FullOwning(.{ .pos, .vel }),
+};
+const MyWorld = ecs.World(.{ .stores = Stores, .groups = Groups });
 
-var world: World = undefined;
-world.init(allocator);
-defer world.deinit();
+const MoveSystem = struct {
+    pub fn run(
+        ctx: SimCtx,
+        movers: ecs.Group(.movers, .{
+            .pos = ecs.Write(Position),
+            .vel = ecs.Read(Velocity),
+        }),
+    ) void {
+        const g = movers.slice();
+        for (g.pos, g.vel) |*p, v| {
+            p.x += v.dx * ctx.dt;
+            p.y += v.dy * ctx.dt;
+        }
+    }
+};
 
-const e = try world.createEntity();
-try world.stores.pos.insert(e.id, .{ .x = 0, .y = 0 });
-try world.stores.vel.insert(e.id, .{ .dx = 1, .dy = 0 });
-try world.tick(dt);
+const SimSchedule = ecs.Schedule(MyWorld, SimCtx, .{
+    ecs.stage(.update, .{MoveSystem}),
+});
+
+pub fn run(allocator: std.mem.Allocator) !void {
+    var world = MyWorld.init(allocator);
+    defer world.deinit();
+
+    var sched = try SimSchedule.init(allocator);
+    defer sched.deinit();
+
+    const e = try world.createEntity();
+    try world.addComponent(e, .pos, .{ .x = 0, .y = 0 });
+    try world.addComponent(e, .vel, .{ .dx = 10, .dy = 20 });
+
+    var clock = ecs.FixedClock.init(1.0 / 60.0, 5);
+    clock.accumulate(1.0 / 30.0);
+    while (clock.step()) {
+        try sched.runSingleThreaded(&world, .{ .dt = clock.step_dt });
+        // Or multi-threaded over Zig 0.17 std.Io:
+        // try sched.runMultiThreaded(&world, .{ .dt = clock.step_dt }, io);
+    }
+}
 ```
 
-`World.init` is in-place: it constructs stores, wires group hooks, and calls
-each system's `init(world)` so pointers into `self.stores` are taken on the
-live World. Do not copy World after `init`.
-
-A runnable group-based version lives in [`examples/movers.zig`](examples/movers.zig):
+Runnable examples live in [`examples/movers.zig`](examples/movers.zig) (groups,
+`EventQueue`, `FixedClock`, ST + MT schedule parity) and
+[`examples/render_observer.zig`](examples/render_observer.zig) (separate
+fixed-step simulation + strictly read-only `*const World` render schedule):
 
 ```sh
+zig version        # 0.17.0
+zig fmt --check .
+zig build test
 zig build example
 ```
 
@@ -99,75 +113,36 @@ zig build example
 
 | Piece | Role |
 |-------|------|
-| `World` / `WorldWithGroups` | Owns stores + systems; tick, entity alloc, destroy sweep |
-| `EntityRef` | `{ id, gen }` handle; stale after destroy |
-| `SparseSet(T)` | Default per-entity store (hash sparse + SoA dense) |
-| `FullOwning` groups | Packed aligned prefix across ≥2 SparseSet fields |
-| `ComponentStore(T)` | Fat-pointer vtable so systems do not hard-code a backend |
-| `SingletonStore(T)` | Optional global value (resources) |
-| `query` / `queryExclude` | Intersection iterators over SparseSet / DenseSparseSet |
-| `CommandQueues(Queues)` | Tick-scoped typed command bag (`clearTickScoped`) |
-| `InputState` | Pre-tick device snapshot (not entity-keyed) |
-| `ThrottledSystem(T, interval)` | Accumulator wrapper around any system |
-| `SlidingWindow(T, N)` | Fixed-capacity chronological ring |
-| `Dense` / `Ring` / `DoubleBuffered` sparse sets | Alternate backends; same store contract |
+| `World(Config)` / `Empty` | Pure-data unpinned world owning entity registry, uniform stores, and `FullOwning` group state |
+| `EntityRef` / `EntityReserver` | Even/odd generational handles (`isAlive`, `deref`, `ref`) + lock-free atomic reservation for parallel spawns |
+| `SparseSet(T)` | Unmanaged paged sparse set (O(1) non-hashing lookup, lazy pages, SoA dense slices, zero-byte ZST tags, strong OOM safety) |
+| `Singleton(T)` | Value-carrying global resource (`Singleton(?T)` for optional) with comptime `init` / `deinit` |
+| `FullOwning` / `Group` | Comptime hook-free packed dense prefix across ≥ 2 `SparseSet` fields (`world.syncGroups()` escape hatch for bulk loads) |
+| `Commands(SubsetStores)` | Subset-typed deferred structural command buffer (`spawn`, `destroy`, `add`, `remove`) flushing into any superset `World` |
+| `EventQueue(T)` | Unmanaged multi-reader event queue (`Singleton(EventQueue(T))`) with O(1) `swap()` for double-buffering |
+| `FixedClock` | Pure-logic fixed-timestep accumulator (`f64`), debt clamp, step drain, and render interpolation `alpha()` |
+| `Schedule` / `stage` / `ConflictGraph` | Comptime access-verified multi-stage scheduler with deterministic sync points, `.main_thread` affinity, and ST + MT (`std.Io`) runners |
+| `Read` / `Write` / `ReadSingleton` / `WriteSingleton` | Compiler-enforced system views (`*Field` variants disambiguate duplicate types); `Write` omits structural mutations |
+| `Entities` / `EventReader` / `EventWriter` | Read-only entity liveness view (`isAlive`, `deref`, `ref`) and parallel-safe staged event views |
+| `MergeStructs` / `SlidingWindow` | Comptime struct composition (`SimStores` + `RenderStores`) and fixed-capacity chronological ring |
 
-World discovers optional store behaviour with `@hasDecl`:
+## Core design choices
 
-| Decl | When |
-|------|------|
-| `init(allocator)` / `deinit()` | Always |
-| `tickPressurePass(entity_budget)` | Start of every `World.tick` |
-| `remove(id)` | `destroyEntity` / `clearEntityComponents` |
-| `advance()` | `World.advanceRingBuffers` (orchestrator, after observers) |
-| `clearTickScoped()` | End of every `World.tick` |
+- **Pure data `World`**: `World.init(allocator)` returns by value with zero self-referential pointers; compose multiple independent `Schedule`s (fixed sim, frame update, strictly read-only `*const World` render) over one `World`.
+- **Direct slice iteration (no `Query` DSL)**: Systems declare `Read`/`Write` and `Group` parameters directly and iterate slices with plain Zig `for` loops (zero extra scheduling overhead, named variables, natural early-outs and optional lookups).
+- **Safe parallel scheduling by construction**: `Write(T)` permits value mutation only; structural edits go through per-system `*Commands(SubsetStores)` (or exclusive `*World` barriers) and flush in deterministic system declaration order at each stage boundary.
+- **Platform-agnostic core**: Input devices, rendering, audio, and windowing stay in the caller's platform layer and communicate via `RunCtx` and `EventQueue(T)`.
 
-There is **no** component registry, system vtable, or scheduler. `Stores` and
-`Systems` are plain structs; field declaration order **is** causality.
+## Specifications & Backlog
 
-## Groups
-
-```zig
-const Groups = struct {
-    movers: ecs.FullOwning(.{ .pos, .vel }),
-};
-const World = ecs.WorldWithGroups(Stores, Systems, Groups);
-
-// system field:
-movers: ecs.FullOwningGroup(Stores, Groups, .movers) = undefined,
-
-// in system init:
-self.movers = world.groupView(.movers);
-
-// in update — re-derive every tick, never cache the slices:
-const g = self.movers.groupSlice();
-for (g.pos, g.vel) |*p, *v| { ... }
-```
-
-Load order: `init` (hooks) → `createEntity` + inserts.
-
-A `Stores` field belongs to at most one group. `SparseSet.clear` on a hooked
-store panics in safe builds; use `world.clearGroup(.movers)`.
+- Durable behavioral specs live in [`openspec/specs/`](openspec/specs/) (`component-storage`, `world-data-model`, `event-and-clock`, `system-access`, `schedule-runtime`, `entity-liveness`).
+- Upcoming work and YAGNI-gated follow-ups are tracked in [`BACKLOG.md`](BACKLOG.md).
 
 ## Versioning
 
-- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`0.1.0`).
-- `zig fetch --save git+https://github.com/stayler92/zecs#0.1.0`
+- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`0.2.0`).
+- `zig fetch --save git+https://github.com/stayler92/zecs#0.2.0`
 - Do not pin `main` / `develop`.
-
-## Docs
-
-| Doc | Covers |
-|-----|--------|
-| [CONTEXT.md](CONTEXT.md) | Vocabulary |
-| [docs/00-overview.md](docs/00-overview.md) | Layout and mental model |
-| [docs/01-data-storage.md](docs/01-data-storage.md) | Stores, ComponentStore, pressure pass |
-| [docs/02-entity-lifecycle.md](docs/02-entity-lifecycle.md) | Ids, generations, create/destroy |
-| [docs/03-systems.md](docs/03-systems.md) | System contract, throttling, order |
-| [docs/04-commands.md](docs/04-commands.md) | Tick-scoped command queues |
-| [docs/05-groups.md](docs/05-groups.md) | Full-owning groups |
-| [docs/appendix-store-backends.md](docs/appendix-store-backends.md) | Alternate sparse-set backends |
-| [docs/roadmap.md](docs/roadmap.md) | Scene / Platform (planned) |
 
 ## License
 
