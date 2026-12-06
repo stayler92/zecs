@@ -6,7 +6,7 @@
 //! - Classifies stateless vs stateful (`self: *@This()` / `*const @This()`),
 //!   optional `RunCtx`, `*Commands(SubsetStores)`, exclusive `*World`, and all
 //!   `access.zig` views (`Read`, `Write`, `ReadSingleton`, `WriteSingleton`,
-//!   `Query`, `QueryExclude`, `Group`, `EventReader`, `EventWriter`).
+//!   `Entities`, `Group`, `EventReader`, `EventWriter`).
 //! - Expands `Group` views to their underlying `Stores` fields.
 //! - Rejects intra-system aliasing (e.g. `Write(T)` + `Read(T)` on the same
 //!   store), missing/ambiguous stores, invalid groups, incompatible `Commands`,
@@ -30,8 +30,7 @@ pub const ParamKind = enum {
     write_store,
     read_singleton,
     write_singleton,
-    query,
-    query_ptr,
+    entities,
     group,
     event_reader,
     event_writer,
@@ -90,10 +89,6 @@ fn isContainer(comptime T: type) bool {
 
 fn isCommandsType(comptime T: type) bool {
     return isContainer(T) and @hasDecl(T, "is_commands") and T.is_commands;
-}
-
-fn isQueryType(comptime T: type) bool {
-    return access.isAccessDescriptor(T) and T.zecs_access_kind == .query;
 }
 
 fn extractThreadAffinity(comptime System: type) union(enum) { ok: ThreadAffinity, err: []const u8 } {
@@ -211,7 +206,7 @@ fn analyzeSystem(
                 return .{ .err = "System '" ++ @typeName(System) ++ "': duplicate exclusive `*World` parameter" };
             }
             if (has_store_or_cmd_access) {
-                return .{ .err = "System '" ++ @typeName(System) ++ "': exclusive `*World` cannot be combined with store, query, group, event, or Commands parameters (aliasing conflict)" };
+                return .{ .err = "System '" ++ @typeName(System) ++ "': exclusive `*World` cannot be combined with store, entities, group, event, or Commands parameters (aliasing conflict)" };
             }
             is_exclusive = true;
             is_read_only = false;
@@ -220,10 +215,10 @@ fn analyzeSystem(
             continue;
         }
         if (P == *const World) {
-            return .{ .err = "System '" ++ @typeName(System) ++ "': `*const World` is not a schedule parameter; declare read-only views (Read, ReadSingleton, Query, Group, EventReader)" };
+            return .{ .err = "System '" ++ @typeName(System) ++ "': `*const World` is not a schedule parameter; declare read-only views (Read, ReadSingleton, Entities, Group, EventReader)" };
         }
 
-        // 4. Pointer parameters: *Commands(SubsetStores) or *Query(...)
+        // 4. Pointer parameters: *Commands(SubsetStores)
         if (@typeInfo(P) == .pointer and @typeInfo(P).pointer.size == .one) {
             const ptr_info = @typeInfo(P).pointer;
             const Child = ptr_info.child;
@@ -242,22 +237,6 @@ fn analyzeSystem(
                 uses_commands = true;
                 is_read_only = false;
                 params_buf[pi] = .{ .kind = .commands, .param_type = P };
-                continue;
-            }
-
-            if (isQueryType(Child)) {
-                if (ptr_info.attrs.@"const") {
-                    return .{ .err = "System '" ++ @typeName(System) ++ "': pass `Query` by value or mutable pointer, not `*const Query`" };
-                }
-                if (is_exclusive) {
-                    return .{ .err = "System '" ++ @typeName(System) ++ "': exclusive `*World` cannot be combined with Query parameter (aliasing conflict)" };
-                }
-                if (recordQueryAccess(Stores, store_names, System, Child, &reads, &writes)) |err_msg| {
-                    return .{ .err = err_msg };
-                }
-                if (!Child.is_read_only) is_read_only = false;
-                has_store_or_cmd_access = true;
-                params_buf[pi] = .{ .kind = .query_ptr, .param_type = P };
                 continue;
             }
         }
@@ -311,12 +290,12 @@ fn analyzeSystem(
                     is_read_only = false;
                     params_buf[pi] = .{ .kind = .write_singleton, .param_type = P, .store_idx = idx };
                 },
-                .query => {
-                    if (recordQueryAccess(Stores, store_names, System, P, &reads, &writes)) |err_msg| {
-                        return .{ .err = err_msg };
-                    }
-                    if (!P.is_read_only) is_read_only = false;
-                    params_buf[pi] = .{ .kind = .query, .param_type = P };
+                .entities => {
+                    // World.generations.items is immutable during non-exclusive stages
+                    // (including concurrent EntityReserver.reserve()), so no store
+                    // conflict bits are set and is_read_only stays true. Exclusive
+                    // *World systems already serialize against every system in the stage.
+                    params_buf[pi] = .{ .kind = .entities, .param_type = P };
                 },
                 .group => {
                     const binding = switch (access.resolveGroup(World, P)) {
@@ -398,35 +377,6 @@ fn recordStoreAccess(
             return "System '" ++ @typeName(System) ++ "': intra-system aliasing conflict on store '" ++ sname ++ "' (read overlaps mutable borrow)";
         }
         reads[store_idx] = true;
-    }
-    return null;
-}
-
-fn recordQueryAccess(
-    comptime Stores: type,
-    comptime store_names: []const []const u8,
-    comptime System: type,
-    comptime QueryType: type,
-    reads: anytype,
-    writes: anytype,
-) ?[]const u8 {
-    for (QueryType.include_descriptors) |D| {
-        const idx = switch (access.resolveEntityStore(Stores, D.field_tag, D.Elem)) {
-            .ok => |v| v,
-            .err => |msg| return "System '" ++ @typeName(System) ++ "': " ++ msg,
-        };
-        if (recordStoreAccess(store_names, System, idx, D.is_write, reads, writes)) |err_msg| {
-            return err_msg;
-        }
-    }
-    for (QueryType.exclude_descriptors) |E| {
-        const idx = switch (access.resolveEntityStore(Stores, E.field_tag, E.Elem)) {
-            .ok => |v| v,
-            .err => |msg| return "System '" ++ @typeName(System) ++ "': " ++ msg,
-        };
-        if (recordStoreAccess(store_names, System, idx, false, reads, writes)) |err_msg| {
-            return err_msg;
-        }
     }
     return null;
 }
@@ -844,11 +794,11 @@ test "ConflictGraph - diagnostics reject intra-system aliasing, missing stores, 
     try testing.expect(msg2 != null);
     try testing.expect(std.mem.indexOf(u8, msg2.?, "aliasing") != null);
 
-    // 3. Duplicate Write(Pos) inside Query
-    const AliasQuery = struct {
-        pub fn run(_: access.Query(.{ access.Write(Pos), access.Write(Pos) })) void {}
+    // 3. Duplicate Write(Pos) in same system
+    const AliasDoubleWrite = struct {
+        pub fn run(_: access.Write(Pos), _: access.Write(Pos)) void {}
     };
-    const msg3 = comptime validateStageMessage(TestWorld, SimCtx, .{AliasQuery});
+    const msg3 = comptime validateStageMessage(TestWorld, SimCtx, .{AliasDoubleWrite});
     try testing.expect(msg3 != null);
     try testing.expect(std.mem.indexOf(u8, msg3.?, "aliasing") != null);
 
@@ -860,13 +810,27 @@ test "ConflictGraph - diagnostics reject intra-system aliasing, missing stores, 
     try testing.expect(msg4 != null);
     try testing.expect(std.mem.indexOf(u8, msg4.?, "Unregistered") != null);
 
-    // 5. Exclusive *World combined with Read(Pos)
+    // 5. Exclusive *World combined with Read(Pos) or Entities (both parameter orders)
     const ExclOverlap = struct {
         pub fn run(_: *TestWorld, _: access.Read(Pos)) void {}
     };
     const msg5 = comptime validateStageMessage(TestWorld, SimCtx, .{ExclOverlap});
     try testing.expect(msg5 != null);
     try testing.expect(std.mem.indexOf(u8, msg5.?, "aliasing") != null);
+
+    const ExclEntitiesFirst = struct {
+        pub fn run(_: *TestWorld, _: access.Entities) void {}
+    };
+    const msg5b = comptime validateStageMessage(TestWorld, SimCtx, .{ExclEntitiesFirst});
+    try testing.expect(msg5b != null);
+    try testing.expect(std.mem.indexOf(u8, msg5b.?, "aliasing") != null);
+
+    const ExclEntitiesSecond = struct {
+        pub fn run(_: access.Entities, _: *TestWorld) void {}
+    };
+    const msg5c = comptime validateStageMessage(TestWorld, SimCtx, .{ExclEntitiesSecond});
+    try testing.expect(msg5c != null);
+    try testing.expect(std.mem.indexOf(u8, msg5c.?, "aliasing") != null);
 
     // 6. Incompatible Commands subset
     const BadSub = struct {
@@ -892,4 +856,38 @@ test "ConflictGraph - diagnostics reject intra-system aliasing, missing stores, 
         pub fn run(_: access.Read(Pos), _: access.Read(Pos)) void {}
     };
     try testing.expect((comptime validateStageMessage(TestWorld, SimCtx, .{DualRead})) == null);
+}
+
+test "ConflictGraph - Entities adds zero non-exclusive edges, preserves is_read_only, and serializes with exclusive *World" {
+    const SysA = struct {
+        pub fn run(_: access.Entities, _: access.Read(Pos)) void {}
+    };
+    const SysB = struct {
+        pub fn run(_: access.Entities, _: access.Write(Health), _: *Commands(TestStores)) void {}
+    };
+    const SysC = struct {
+        pub fn run(_: access.Entities, _: access.EventWriter(SoundEvent)) !void {}
+    };
+
+    const GParallel = ConflictGraph(TestWorld, void, .{ SysA, SysB, SysC });
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 2 }, GParallel.roots);
+    try testing.expectEqualSlices(u16, &.{ 0, 0, 0 }, &GParallel.in_degrees);
+    try testing.expect(!GParallel.is_read_only);
+
+    // Read-only stage with Entities remains strictly read-only
+    const GReadOnly = ConflictGraph(TestWorld, void, .{SysA});
+    try testing.expect(GReadOnly.is_read_only);
+
+    // Exclusive *World still serializes against Entities-only systems
+    const SysEntOnly = struct {
+        pub fn run(_: access.Entities) void {}
+    };
+    const SysExcl = struct {
+        pub fn run(_: *TestWorld) void {}
+    };
+    const GExcl = ConflictGraph(TestWorld, void, .{ SysEntOnly, SysExcl, SysEntOnly });
+    try testing.expectEqualSlices(u16, &.{0}, GExcl.roots);
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 1 }, &GExcl.in_degrees);
+    try testing.expectEqualSlices(u16, &.{1}, GExcl.dependents[0]);
+    try testing.expectEqualSlices(u16, &.{2}, GExcl.dependents[1]);
 }

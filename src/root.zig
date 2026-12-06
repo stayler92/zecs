@@ -30,10 +30,6 @@ pub const FixedClock = @import("time/fixed_clock.zig").FixedClock;
 pub const MergeStructs = @import("shared/merge_structs.zig").MergeStructs;
 pub const SlidingWindow = @import("shared/sliding_window.zig").SlidingWindow;
 
-pub const query = @import("query/query.zig").query;
-pub const queryExclude = @import("query/query.zig").queryExclude;
-pub const makeQueries = @import("query/query.zig").makeQueries;
-
 pub const ThrottledSystem = @import("system/throttled_system.zig").ThrottledSystem;
 pub const ThrottledSystemN = @import("system/throttled_system.zig").ThrottledSystemN;
 pub const Metrics = @import("system/throttled_system.zig").Metrics;
@@ -47,8 +43,7 @@ pub const ReadSingleton = access_mod.ReadSingleton;
 pub const WriteSingleton = access_mod.WriteSingleton;
 pub const ReadSingletonField = access_mod.ReadSingletonField;
 pub const WriteSingletonField = access_mod.WriteSingletonField;
-pub const Query = access_mod.Query;
-pub const QueryExclude = access_mod.QueryExclude;
+pub const Entities = access_mod.Entities;
 pub const Group = access_mod.Group;
 pub const EventReader = access_mod.EventReader;
 pub const EventWriter = access_mod.EventWriter;
@@ -83,14 +78,18 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
     try std.testing.expect(@hasDecl(Root, "WriteSingleton"));
     try std.testing.expect(@hasDecl(Root, "ReadSingletonField"));
     try std.testing.expect(@hasDecl(Root, "WriteSingletonField"));
-    try std.testing.expect(@hasDecl(Root, "Query"));
-    try std.testing.expect(@hasDecl(Root, "QueryExclude"));
+    try std.testing.expect(@hasDecl(Root, "Entities"));
     try std.testing.expect(@hasDecl(Root, "Group"));
     try std.testing.expect(@hasDecl(Root, "EventReader"));
     try std.testing.expect(@hasDecl(Root, "EventWriter"));
     try std.testing.expect(@hasDecl(Root, "ThreadAffinity"));
     try std.testing.expect(@hasDecl(Root, "ConflictGraph"));
 
+    try std.testing.expect(!@hasDecl(Root, "query"));
+    try std.testing.expect(!@hasDecl(Root, "queryExclude"));
+    try std.testing.expect(!@hasDecl(Root, "makeQueries"));
+    try std.testing.expect(!@hasDecl(Root, "Query"));
+    try std.testing.expect(!@hasDecl(Root, "QueryExclude"));
     try std.testing.expect(!@hasDecl(Root, "WorldWithGroups"));
     try std.testing.expect(!@hasDecl(Root, "WorldWithRender"));
     try std.testing.expect(!@hasDecl(Root, "WorldWithGroupsAndRender"));
@@ -113,7 +112,6 @@ test {
     _ = @import("time/fixed_clock.zig");
     _ = @import("shared/merge_structs.zig");
     _ = @import("shared/sliding_window.zig");
-    _ = @import("query/query.zig");
     _ = @import("system/throttled_system.zig");
     _ = @import("schedule/access.zig");
     _ = @import("schedule/conflict_graph.zig");

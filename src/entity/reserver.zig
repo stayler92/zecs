@@ -12,14 +12,15 @@ const EntityRef = constants.EntityRef;
 ///    `begin` snapshots the current `recycled` and `generations` slices (both
 ///    immutable while the window is open) plus `next_entity`.
 /// 2. Any number of threads may call `reserve()` concurrently without locks:
-///    - First CAS-pops an index from `recycled_cursor` and pairs it with its
-///      existing bumped generation in `generations`.
+///    - First CAS-pops an index from `recycled_cursor` and pairs it with the
+///      next even generation (`generations[id] +% 1`) without mutating `generations`.
 ///    - Once `recycled_cursor` reaches 0, CAS-increments `next_entity` (guarding
-///      against `maxInt(EntityIdType)` overflow) and returns generation 0.
+///      against `maxInt(EntityIdType)` overflow) and returns even generation 0.
 /// 3. At the sync point (`World.commitReservations()`), `commit` extends
-///    `generations` with 0s for freshly allocated IDs, shrinks `recycled.items.len`
-///    to `recycled_cursor`, updates `next_entity`, and clears internal slices so
-///    `World` retains zero self-referential pointers.
+///    `generations` with 0s for freshly allocated IDs (fallible step first),
+///    then transitions popped recycled slots from odd to even (`+%= 1`), shrinks
+///    `recycled.items.len` to `recycled_cursor`, updates `next_entity`, and clears
+///    internal slices so `World` retains zero self-referential pointers.
 pub const EntityReserver = struct {
     recycled: []const EntityIdType = &.{},
     generations: []const GenerationType = &.{},
@@ -56,7 +57,9 @@ pub const EntityReserver = struct {
                 cur = updated;
             } else {
                 const id = self.recycled[cur - 1];
-                return .{ .id = id, .gen = self.generations[id] };
+                const g = self.generations[id];
+                std.debug.assert((g & 1) == 1);
+                return .{ .id = id, .gen = g +% 1 };
             }
         }
 
@@ -91,6 +94,12 @@ pub const EntityReserver = struct {
             try generations.appendNTimes(allocator, 0, extra);
         }
 
+        // Infallible commit: transition popped recycled slots from odd (dead) to even (alive).
+        for (recycled.items[new_recycled_len..]) |id| {
+            std.debug.assert((generations.items[id] & 1) == 1);
+            generations.items[id] +%= 1;
+        }
+
         recycled.items.len = new_recycled_len;
         next_entity.* = new_next;
         self.recycled = &.{};
@@ -111,8 +120,8 @@ test "EntityReserver - reuses recycled IDs first then increments next_entity" {
     var generations: std.ArrayList(GenerationType) = .empty;
     defer generations.deinit(testing.allocator);
 
-    // Simulate 3 existing entities (0, 1, 2) where 0 (gen 2) and 2 (gen 1) were destroyed.
-    try generations.appendSlice(testing.allocator, &.{ 2, 0, 1 });
+    // Simulate 3 existing entities (0, 1, 2) where 0 (odd gen 3) and 2 (odd gen 1) were destroyed.
+    try generations.appendSlice(testing.allocator, &.{ 3, 0, 1 });
     try recycled.appendSlice(testing.allocator, &.{ 0, 2 });
     var next_entity: EntityIdType = 3;
 
@@ -124,14 +133,16 @@ test "EntityReserver - reuses recycled IDs first then increments next_entity" {
     const r2 = try reserver.reserve();
     const r3 = try reserver.reserve();
 
-    // LIFO reuse of recycled slots with their bumped generations
-    try testing.expectEqual(EntityRef{ .id = 2, .gen = 1 }, r0);
-    try testing.expectEqual(EntityRef{ .id = 0, .gen = 2 }, r1);
-    // Fresh IDs starting from next_entity with gen 0
+    // LIFO reuse of recycled slots with their next even generations
+    try testing.expectEqual(EntityRef{ .id = 2, .gen = 2 }, r0);
+    try testing.expectEqual(EntityRef{ .id = 0, .gen = 4 }, r1);
+    // Fresh IDs starting from next_entity with even gen 0
     try testing.expectEqual(EntityRef{ .id = 3, .gen = 0 }, r2);
     try testing.expectEqual(EntityRef{ .id = 4, .gen = 0 }, r3);
 
-    // Before commit, fresh IDs are beyond generations length
+    // Before commit, BOTH recycled and fresh reservations report not alive
+    try testing.expect(!constants.isAlive(&generations, r0));
+    try testing.expect(!constants.isAlive(&generations, r1));
     try testing.expect(!constants.isAlive(&generations, r2));
     try testing.expect(!constants.isAlive(&generations, r3));
 
@@ -144,6 +155,45 @@ test "EntityReserver - reuses recycled IDs first then increments next_entity" {
     try testing.expect(constants.isAlive(&generations, r1));
     try testing.expect(constants.isAlive(&generations, r2));
     try testing.expect(constants.isAlive(&generations, r3));
+}
+
+test "EntityReserver - OOM during commit leaves generations and recycled intact" {
+    var recycled: std.ArrayList(EntityIdType) = .empty;
+    defer recycled.deinit(testing.allocator);
+    var generations: std.ArrayList(GenerationType) = .empty;
+    defer generations.deinit(testing.allocator);
+
+    // Exact capacity of 2 so appending fresh IDs forces reallocation
+    try generations.ensureTotalCapacityPrecise(testing.allocator, 2);
+    generations.appendSliceAssumeCapacity(&.{ 1, 0 });
+    try recycled.append(testing.allocator, 0);
+    var next_entity: EntityIdType = 2;
+
+    var reserver: EntityReserver = .empty;
+    reserver.begin(recycled.items, generations.items, next_entity);
+
+    const r_recycled = try reserver.reserve();
+    const r_fresh = try reserver.reserve();
+    try testing.expectEqual(EntityRef{ .id = 0, .gen = 2 }, r_recycled);
+    try testing.expectEqual(EntityRef{ .id = 2, .gen = 0 }, r_fresh);
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(
+        error.OutOfMemory,
+        reserver.commit(failing.allocator(), &recycled, &generations, &next_entity),
+    );
+
+    // State must be completely unchanged after OOM
+    try testing.expectEqualSlices(GenerationType, &.{ 1, 0 }, generations.items);
+    try testing.expectEqualSlices(EntityIdType, &.{0}, recycled.items);
+    try testing.expectEqual(@as(EntityIdType, 2), next_entity);
+    try testing.expect(!constants.isAlive(&generations, r_recycled));
+    try testing.expect(!constants.isAlive(&generations, r_fresh));
+
+    // Retrying with a working allocator commits cleanly
+    try reserver.commit(testing.allocator, &recycled, &generations, &next_entity);
+    try testing.expect(constants.isAlive(&generations, r_recycled));
+    try testing.expect(constants.isAlive(&generations, r_fresh));
 }
 
 test "EntityReserver - detects TooManyEntities at maxInt sentinel" {
@@ -170,7 +220,7 @@ test "EntityReserver - concurrent multi-threaded reservations are unique and reu
     var generations: std.ArrayList(GenerationType) = .empty;
     defer generations.deinit(testing.allocator);
 
-    // Seed 64 existing entities; recycle the 32 even ones with bumped gen = 3.
+    // Seed 64 existing entities; recycle the 32 even ones with odd dead gen = 3.
     var i: EntityIdType = 0;
     while (i < 64) : (i += 1) {
         if (i % 2 == 0) {
@@ -216,7 +266,7 @@ test "EntityReserver - concurrent multi-threaded reservations are unique and reu
             try testing.expect(!gop.found_existing);
             try testing.expect(constants.isAlive(&generations, ref));
             if (ref.id < 64) {
-                try testing.expectEqual(@as(GenerationType, 3), ref.gen);
+                try testing.expectEqual(@as(GenerationType, 4), ref.gen);
                 reused_count += 1;
             } else {
                 try testing.expectEqual(@as(GenerationType, 0), ref.gen);

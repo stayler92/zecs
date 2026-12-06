@@ -96,11 +96,13 @@ const DrawSpritesSystem = struct {
 
     pub fn run(
         ctx: RenderCtx,
-        q: ecs.Query(.{ ecs.Read(Position), ecs.Read(Sprite) }),
+        pos: ecs.Read(Position),
+        sprite: ecs.Read(Sprite),
     ) void {
         _ = ctx.alpha;
-        while (q.next()) |row| {
-            ctx.frame.drawSprite(row.c0.x, row.c0.y, row.c1.glyph);
+        for (sprite.entities(), sprite.values()) |eid, s| {
+            const p = pos.get(eid) orelse continue;
+            ctx.frame.drawSprite(p.x, p.y, s.glyph);
         }
     }
 };

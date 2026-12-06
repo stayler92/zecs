@@ -15,17 +15,18 @@
 //! - `EventReader(T)` / `EventWriter(T)`: read-only access to `World`'s
 //!   `Singleton(EventQueue(T))` and parallel-safe write access to a per-system
 //!   staging buffer merged at the stage sync point.
+//! - `Entities`: read-only view over `World`'s even/odd generation table for
+//!   `isAlive(ref)`, `deref(ref)`, and `ref(id)`.
 const std = @import("std");
-const builtin = @import("builtin");
 const constants = @import("../entity/constants.zig");
 const EntityIdType = constants.EntityIdType;
+const GenerationType = constants.GenerationType;
+const EntityRef = constants.EntityRef;
 const SparseSet = @import("../store/sparse_set.zig").SparseSet;
 const Singleton = @import("../store/singleton.zig").Singleton;
 const StoreKind = @import("../store/store_kind.zig").StoreKind;
 const EventQueue = @import("../event/event_queue.zig").EventQueue;
 const group_mod = @import("../group/group.zig");
-
-const track_mutations = builtin.mode.runtimeSafety();
 
 /// Execution thread preference for a scheduled system.
 pub const ThreadAffinity = enum {
@@ -41,7 +42,7 @@ pub const AccessKind = enum {
     write_store,
     read_singleton,
     write_singleton,
-    query,
+    entities,
     group,
     event_reader,
     event_writer,
@@ -416,392 +417,36 @@ pub fn resolveEventQueueStore(
 }
 
 // ---------------------------------------------------------------------------
-// Query & QueryExclude concrete system views
+// Entities read-only liveness view
 // ---------------------------------------------------------------------------
 
-fn normalizeIncludeDescriptors(comptime AccessTuple: anytype) []const type {
-    const T = @TypeOf(AccessTuple);
-    const info = @typeInfo(T);
-    if (info == .pointer and info.pointer.size == .slice and info.pointer.child == type) {
-        if (AccessTuple.len == 0) @compileError("Query requires at least one Read/Write access descriptor");
-        for (AccessTuple) |D| {
-            validateQueryIncludeDescriptor(D);
-        }
-        return AccessTuple;
-    }
-    if (info != .@"struct" or !info.@"struct".is_tuple) {
-        @compileError("Query expects a tuple of Read(T)/Write(T)/ReadField/WriteField descriptors, e.g. .{ ecs.Write(Pos), ecs.Read(Vel) }");
-    }
-    const fnames = info.@"struct".field_names;
-    if (fnames.len == 0) {
-        @compileError("Query requires at least one Read/Write access descriptor");
-    }
-    var out: [fnames.len]type = undefined;
-    inline for (fnames, 0..) |fname, i| {
-        const val = @field(AccessTuple, fname);
-        if (@TypeOf(val) != type) {
-            @compileError("Query tuple elements must be Read/Write descriptor types");
-        }
-        validateQueryIncludeDescriptor(val);
-        out[i] = val;
-    }
-    const frozen = out;
-    return &frozen;
-}
+/// Read-only system parameter view over `World`'s even/odd entity generation table.
+///
+/// Enables scheduled systems to validate stored `EntityRef` handles (`isAlive`,
+/// `deref`) and upgrade raw `EntityIdType` IDs from `Read`/`Write`/`Group` into
+/// live generational `EntityRef`s (`ref`) for `Commands` or cross-entity links.
+pub const Entities = struct {
+    pub const zecs_access_kind: AccessKind = .entities;
+    pub const is_write = false;
 
-fn validateQueryIncludeDescriptor(comptime D: type) void {
-    if (!isAccessDescriptor(D) or (D.zecs_access_kind != .read_store and D.zecs_access_kind != .write_store)) {
-        @compileError("Query include descriptor '" ++ @typeName(D) ++ "' must be Read(T), Write(T), ReadField, or WriteField");
-    }
-}
+    generations: []const GenerationType,
 
-fn normalizeExcludeDescriptors(comptime ExcludeSpec: anytype) []const type {
-    const T = @TypeOf(ExcludeSpec);
-    const info = @typeInfo(T);
-    if (info == .pointer and info.pointer.size == .slice and info.pointer.child == type) {
-        if (ExcludeSpec.len == 0) return &.{};
-        var out: [ExcludeSpec.len]type = undefined;
-        for (ExcludeSpec, 0..) |E, i| {
-            out[i] = normalizeOneExclude(E);
-        }
-        const frozen = out;
-        return &frozen;
-    }
-    if (info != .@"struct" or !info.@"struct".is_tuple) {
-        @compileError("QueryExclude expects ExcludeTypes as a tuple of component types or Read/ReadField descriptors, e.g. .{ Frozen }");
-    }
-    const fnames = info.@"struct".field_names;
-    if (fnames.len == 0) return &.{};
-    var out: [fnames.len]type = undefined;
-    inline for (fnames, 0..) |fname, i| {
-        const val = @field(ExcludeSpec, fname);
-        if (@TypeOf(val) != type) {
-            @compileError("QueryExclude exclude elements must be types");
-        }
-        out[i] = normalizeOneExclude(val);
-    }
-    const frozen = out;
-    return &frozen;
-}
-
-fn normalizeOneExclude(comptime E: type) type {
-    if (isAccessDescriptor(E)) {
-        if (E.zecs_access_kind == .read_store) {
-            return E;
-        }
-        @compileError("QueryExclude exclude descriptor '" ++ @typeName(E) ++ "' cannot grant write access or reference non-entity stores; pass component type T, Read(T), or ReadField(.tag, T)");
-    }
-    return Read(E);
-}
-
-fn QueryView(comptime include_descs: []const type, comptime exclude_descs: []const type) type {
-    comptime {
-        for (include_descs) |I| {
-            for (exclude_descs) |E| {
-                const same_tag = if (I.field_tag == null and E.field_tag == null)
-                    true
-                else if (I.field_tag != null and E.field_tag != null)
-                    std.mem.eql(u8, I.field_tag.?, E.field_tag.?)
-                else
-                    false;
-                if (I.Elem == E.Elem and same_tag) {
-                    @compileError("QueryExclude: component " ++ @typeName(I.Elem) ++ " appears in both Include and Exclude");
-                }
-            }
-        }
+    pub fn init(generations: []const GenerationType) Entities {
+        return .{ .generations = generations };
     }
 
-    const num_inc = include_descs.len;
-    const num_exc = exclude_descs.len;
+    pub fn isAlive(self: Entities, entity_ref: EntityRef) bool {
+        return constants.isAliveSlice(self.generations, entity_ref);
+    }
 
-    const read_only = comptime blk: {
-        for (include_descs) |D| {
-            if (D.is_write) break :blk false;
-        }
-        break :blk true;
-    };
+    pub fn deref(self: Entities, entity_ref: EntityRef) ?EntityIdType {
+        return if (self.isAlive(entity_ref)) entity_ref.id else null;
+    }
 
-    const IncludePtrs = comptime blk: {
-        var ts: [num_inc]type = undefined;
-        for (include_descs, 0..) |D, i| {
-            ts[i] = if (D.is_write) *SparseSet(D.Elem) else *const SparseSet(D.Elem);
-        }
-        break :blk @Tuple(&ts);
-    };
-
-    const ExcludePtrs = comptime blk: {
-        var ts: [num_exc]type = undefined;
-        for (exclude_descs, 0..) |E, i| {
-            ts[i] = *const SparseSet(E.Elem);
-        }
-        break :blk @Tuple(&ts);
-    };
-
-    const ResultType = comptime blk: {
-        var names: [num_inc + 1][]const u8 = undefined;
-        var types: [num_inc + 1]type = undefined;
-        names[0] = "entity";
-        types[0] = EntityIdType;
-        for (include_descs, 0..) |D, i| {
-            names[i + 1] = std.fmt.comptimePrint("c{d}", .{i});
-            types[i + 1] = if (D.is_write) *D.Elem else *const D.Elem;
-        }
-        break :blk @Struct(.auto, null, &names, &types, &@splat(.{}));
-    };
-
-    const IterType = struct {
-        const It = @This();
-        pub const Result = ResultType;
-
-        include_ptrs: IncludePtrs,
-        exclude_ptrs: ExcludePtrs,
-        driver_ids: []const EntityIdType,
-        driver_slot: usize,
-        driver_index: usize,
-        include_versions: if (track_mutations) [num_inc]usize else void,
-        exclude_versions: if (track_mutations) [num_exc]usize else void,
-
-        pub fn hasStructuralMutation(self: *const It) bool {
-            if (comptime !track_mutations) return false;
-            inline for (0..num_inc) |i| {
-                const store = @field(self.include_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                if (store.structuralVersion() != self.include_versions[i]) return true;
-            }
-            inline for (0..num_exc) |i| {
-                const store = @field(self.exclude_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                if (store.structuralVersion() != self.exclude_versions[i]) return true;
-            }
-            return false;
-        }
-
-        pub fn next(self: *It) ?Result {
-            return advanceQuery(
-                self.include_ptrs,
-                self.exclude_ptrs,
-                self.driver_ids,
-                self.driver_slot,
-                &self.driver_index,
-                self.include_versions,
-                self.exclude_versions,
-            );
-        }
-
-        fn advanceQuery(
-            include_ptrs: IncludePtrs,
-            exclude_ptrs: ExcludePtrs,
-            driver_ids: []const EntityIdType,
-            driver_slot: usize,
-            driver_index: *usize,
-            include_versions: if (track_mutations) [num_inc]usize else void,
-            exclude_versions: if (track_mutations) [num_exc]usize else void,
-        ) ?Result {
-            if (comptime track_mutations) {
-                inline for (0..num_inc) |i| {
-                    const store = @field(include_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                    std.debug.assert(store.structuralVersion() == include_versions[i]);
-                }
-                inline for (0..num_exc) |i| {
-                    const store = @field(exclude_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                    std.debug.assert(store.structuralVersion() == exclude_versions[i]);
-                }
-            }
-
-            while (driver_index.* < driver_ids.len) {
-                const dense_idx = driver_index.*;
-                const eid = driver_ids[dense_idx];
-                driver_index.* = dense_idx + 1;
-
-                var excluded = false;
-                exclude_probe: inline for (0..num_exc) |i| {
-                    const store = @field(exclude_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                    if (store.contains(eid)) {
-                        excluded = true;
-                        break :exclude_probe;
-                    }
-                }
-                if (excluded) continue;
-
-                var res: Result = undefined;
-                res.entity = eid;
-
-                var all_present = true;
-                probe: inline for (include_descs, 0..) |D, i| {
-                    const store = @field(include_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                    if (i == driver_slot) {
-                        if (comptime D.is_write) {
-                            @field(res, std.fmt.comptimePrint("c{d}", .{i})) = &store.valuesMut()[dense_idx];
-                        } else {
-                            @field(res, std.fmt.comptimePrint("c{d}", .{i})) = &store.values()[dense_idx];
-                        }
-                    } else {
-                        const maybe_ptr = if (comptime D.is_write) store.getMut(eid) else store.get(eid);
-                        const ptr = maybe_ptr orelse {
-                            all_present = false;
-                            break :probe;
-                        };
-                        @field(res, std.fmt.comptimePrint("c{d}", .{i})) = ptr;
-                    }
-                }
-                if (!all_present) continue;
-                return res;
-            }
-            return null;
-        }
-    };
-
-    return struct {
-        const Self = @This();
-        pub const zecs_access_kind: AccessKind = .query;
-        pub const include_descriptors: []const type = include_descs;
-        pub const exclude_descriptors: []const type = exclude_descs;
-        pub const is_read_only: bool = read_only;
-        pub const Result = ResultType;
-        pub const Iterator = IterType;
-        pub const IncludePtrsType = IncludePtrs;
-        pub const ExcludePtrsType = ExcludePtrs;
-
-        include_ptrs: IncludePtrs,
-        exclude_ptrs: ExcludePtrs,
-        driver_ids: []const EntityIdType,
-        driver_slot: usize,
-        driver_index: *usize,
-        include_versions: if (track_mutations) [num_inc]usize else void,
-        exclude_versions: if (track_mutations) [num_exc]usize else void,
-
-        pub fn init(include_ptrs: IncludePtrs, exclude_ptrs: ExcludePtrs, cursor: *usize) Self {
-            cursor.* = 0;
-            var min_count: usize = std.math.maxInt(usize);
-            var driver_idx: usize = 0;
-            var inc_vers: if (track_mutations) [num_inc]usize else void = undefined;
-            var exc_vers: if (track_mutations) [num_exc]usize else void = undefined;
-
-            inline for (0..num_inc) |i| {
-                const store = @field(include_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                if (comptime track_mutations) {
-                    inc_vers[i] = store.structuralVersion();
-                }
-                const cnt = store.count();
-                if (cnt < min_count) {
-                    min_count = cnt;
-                    driver_idx = i;
-                }
-            }
-            inline for (0..num_exc) |i| {
-                const store = @field(exclude_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                if (comptime track_mutations) {
-                    exc_vers[i] = store.structuralVersion();
-                }
-            }
-
-            var driver_ids: []const EntityIdType = &.{};
-            inline for (0..num_inc) |i| {
-                if (i == driver_idx) {
-                    const store = @field(include_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                    driver_ids = store.entities();
-                }
-            }
-
-            return .{
-                .include_ptrs = include_ptrs,
-                .exclude_ptrs = exclude_ptrs,
-                .driver_ids = driver_ids,
-                .driver_slot = driver_idx,
-                .driver_index = cursor,
-                .include_versions = inc_vers,
-                .exclude_versions = exc_vers,
-            };
-        }
-
-        /// Construct a `Query` view bound directly to a `World.stores` pointer
-        /// (`*Stores`, or `*const Stores` when all slots are `Read`).
-        pub fn fromStores(stores_ptr: anytype, cursor: *usize) Self {
-            const Stores = @typeInfo(@TypeOf(stores_ptr)).pointer.child;
-            const fnames = @typeInfo(Stores).@"struct".field_names;
-
-            var inc_ptrs: IncludePtrs = undefined;
-            inline for (include_descs, 0..) |D, i| {
-                const res = comptime resolveEntityStore(Stores, D.field_tag, D.Elem);
-                const idx = switch (res) {
-                    .ok => |v| v,
-                    .err => |msg| @compileError(msg),
-                };
-                @field(inc_ptrs, std.fmt.comptimePrint("{d}", .{i})) = &@field(stores_ptr.*, fnames[idx]);
-            }
-
-            var exc_ptrs: ExcludePtrs = undefined;
-            inline for (exclude_descs, 0..) |E, i| {
-                const res = comptime resolveEntityStore(Stores, E.field_tag, E.Elem);
-                const idx = switch (res) {
-                    .ok => |v| v,
-                    .err => |msg| @compileError(msg),
-                };
-                @field(exc_ptrs, std.fmt.comptimePrint("{d}", .{i})) = &@field(stores_ptr.*, fnames[idx]);
-            }
-
-            return init(inc_ptrs, exc_ptrs, cursor);
-        }
-
-        /// Advance the query cursor and yield the next matching row.
-        /// Works directly on by-value system parameters `q: ecs.Query(...)`.
-        pub fn next(self: Self) ?Result {
-            return Iterator.advanceQuery(
-                self.include_ptrs,
-                self.exclude_ptrs,
-                self.driver_ids,
-                self.driver_slot,
-                self.driver_index,
-                self.include_versions,
-                self.exclude_versions,
-            );
-        }
-
-        /// Rewind the query cursor back to 0.
-        pub fn reset(self: Self) void {
-            self.driver_index.* = 0;
-        }
-
-        /// Return a fresh value-typed iterator starting at index 0 (independent of `self`'s cursor).
-        pub fn iter(self: Self) Iterator {
-            return .{
-                .include_ptrs = self.include_ptrs,
-                .exclude_ptrs = self.exclude_ptrs,
-                .driver_ids = self.driver_ids,
-                .driver_slot = self.driver_slot,
-                .driver_index = 0,
-                .include_versions = self.include_versions,
-                .exclude_versions = self.exclude_versions,
-            };
-        }
-
-        pub fn hasStructuralMutation(self: Self) bool {
-            if (comptime !track_mutations) return false;
-            inline for (0..num_inc) |i| {
-                const store = @field(self.include_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                if (store.structuralVersion() != self.include_versions[i]) return true;
-            }
-            inline for (0..num_exc) |i| {
-                const store = @field(self.exclude_ptrs, std.fmt.comptimePrint("{d}", .{i}));
-                if (store.structuralVersion() != self.exclude_versions[i]) return true;
-            }
-            return false;
-        }
-    };
-}
-
-/// Typed system parameter view iterating entities matching every `Read`/`Write`
-/// descriptor in `AccessTuple`, enforcing per-slot `*T` vs `*const T` pointers.
-pub fn Query(comptime AccessTuple: anytype) type {
-    const inc = comptime normalizeIncludeDescriptors(AccessTuple);
-    return QueryView(inc, &.{});
-}
-
-/// Typed system parameter view iterating entities matching every `Read`/`Write`
-/// descriptor in `AccessTuple` and lacking every component in `ExcludeTypes`.
-pub fn QueryExclude(comptime AccessTuple: anytype, comptime ExcludeTypes: anytype) type {
-    const inc = comptime normalizeIncludeDescriptors(AccessTuple);
-    const exc = comptime normalizeExcludeDescriptors(ExcludeTypes);
-    return QueryView(inc, exc);
-}
+    pub fn ref(self: Entities, id: EntityIdType) ?EntityRef {
+        return constants.refOfSlice(self.generations, id);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Group concrete system view
@@ -1173,105 +818,44 @@ test "access - EventReader and EventWriter read and stage events cleanly" {
 
 const World = @import("../world.zig").World;
 const FullOwning = group_mod.FullOwning;
-const FrozenTag = struct {};
 
-test "access - Query mixed Read/Write enforces per-slot constness and supports by-value next() and iter()" {
-    const Stores = struct {
-        pos: SparseSet(Pos),
-        vel: SparseSet(Vel),
-        frozen: SparseSet(FrozenTag),
-    };
-    const W = World(.{ .stores = Stores });
-    var world = W.init(testing.allocator);
-    defer world.deinit();
+test "access - Entities exposes read-only even/odd liveness, deref, and ref without mutators" {
+    try testing.expectEqual(AccessKind.entities, Entities.zecs_access_kind);
+    try testing.expect(isAccessDescriptor(Entities));
+    try testing.expect(!Entities.is_write);
+    try testing.expect(!@hasDecl(Entities, "createEntity"));
+    try testing.expect(!@hasDecl(Entities, "destroyEntity"));
+    try testing.expect(!@hasDecl(Entities, "reserveEntity"));
 
-    const e0 = try world.createEntity();
-    const e1 = try world.createEntity();
-    const e2 = try world.createEntity();
+    const gens = [_]GenerationType{ 0, 1, 2, 3 };
+    const ents = Entities.init(&gens);
 
-    try world.addComponent(e0, .pos, .{ .x = 1, .y = 2 });
-    try world.addComponent(e0, .vel, .{ .dx = 10, .dy = 20 });
+    // Live even generations
+    try testing.expect(ents.isAlive(.{ .id = 0, .gen = 0 }));
+    try testing.expectEqual(@as(EntityIdType, 0), ents.deref(.{ .id = 0, .gen = 0 }).?);
+    try testing.expectEqual(EntityRef{ .id = 0, .gen = 0 }, ents.ref(0).?);
 
-    try world.addComponent(e1, .pos, .{ .x = 3, .y = 4 });
-    // e1 has no vel -> skipped
+    try testing.expect(ents.isAlive(.{ .id = 2, .gen = 2 }));
+    try testing.expectEqual(@as(EntityIdType, 2), ents.deref(.{ .id = 2, .gen = 2 }).?);
+    try testing.expectEqual(EntityRef{ .id = 2, .gen = 2 }, ents.ref(2).?);
 
-    try world.addComponent(e2, .pos, .{ .x = 5, .y = 6 });
-    try world.addComponent(e2, .vel, .{ .dx = 30, .dy = 40 });
+    // Stale even generation on recycled live slot
+    try testing.expect(!ents.isAlive(.{ .id = 2, .gen = 0 }));
+    try testing.expect(ents.deref(.{ .id = 2, .gen = 0 }) == null);
 
-    const Q = Query(.{ Write(Pos), Read(Vel) });
-    try testing.expectEqual(AccessKind.query, Q.zecs_access_kind);
-    try testing.expect(!Q.is_read_only);
+    // Dead odd generations (including forged matching odd gen)
+    try testing.expect(!ents.isAlive(.{ .id = 1, .gen = 0 }));
+    try testing.expect(!ents.isAlive(.{ .id = 1, .gen = 1 }));
+    try testing.expect(ents.deref(.{ .id = 1, .gen = 1 }) == null);
+    try testing.expect(ents.ref(1) == null);
+    try testing.expect(ents.ref(3) == null);
 
-    // By-value const `q` works directly with `while (q.next()) |row|` (same as system param!)
-    var cursor: usize = 0;
-    const q = Q.fromStores(&world.stores, &cursor);
-    var visited: usize = 0;
-    while (q.next()) |row| {
-        try testing.expectEqual(*Pos, @TypeOf(row.c0));
-        try testing.expectEqual(*const Vel, @TypeOf(row.c1));
-        row.c0.x += row.c1.dx;
-        row.c0.y += row.c1.dy;
-        visited += 1;
-    }
-    try testing.expectEqual(@as(usize, 2), visited);
-    try testing.expectEqual(@as(f32, 11), world.getComponent(e0, .pos).?.x);
-    try testing.expectEqual(@as(f32, 3), world.getComponent(e1, .pos).?.x);
-    try testing.expectEqual(@as(f32, 35), world.getComponent(e2, .pos).?.x);
-
-    // Independent value iterator via q.iter() starts at 0 without resetting q
-    var it = q.iter();
-    var count2: usize = 0;
-    while (it.next()) |_| count2 += 1;
-    try testing.expectEqual(@as(usize, 2), count2);
-
-    // Read-only Query binds against *const Stores
-    const ROQ = Query(.{ Read(Pos), Read(Vel) });
-    try testing.expect(ROQ.is_read_only);
-    const const_stores: *const Stores = &world.stores;
-    var ro_cursor: usize = 0;
-    const ro_q = ROQ.fromStores(const_stores, &ro_cursor);
-    var sum_x: f32 = 0;
-    while (ro_q.next()) |row| {
-        try testing.expectEqual(*const Pos, @TypeOf(row.c0));
-        try testing.expectEqual(*const Vel, @TypeOf(row.c1));
-        sum_x += row.c0.x;
-    }
-    try testing.expectEqual(@as(f32, 46), sum_x);
-}
-
-test "access - QueryExclude filters excluded entities and supports ZST and field-tag descriptors" {
-    const Stores = struct {
-        pos: SparseSet(Vec2),
-        prev_pos: SparseSet(Vec2),
-        frozen: SparseSet(FrozenTag),
-    };
-    const W = World(.{ .stores = Stores });
-    var world = W.init(testing.allocator);
-    defer world.deinit();
-
-    const e0 = try world.createEntity();
-    const e1 = try world.createEntity();
-
-    try world.addComponent(e0, .pos, .{ .x = 10, .y = 0 });
-    try world.addComponent(e0, .prev_pos, .{ .x = 1, .y = 0 });
-
-    try world.addComponent(e1, .pos, .{ .x = 20, .y = 0 });
-    try world.addComponent(e1, .prev_pos, .{ .x = 2, .y = 0 });
-    try world.addComponent(e1, .frozen, .{});
-
-    const Q = QueryExclude(.{ WriteField(.pos, Vec2), ReadField(.prev_pos, Vec2) }, .{FrozenTag});
-    var cursor: usize = 0;
-    const q = Q.fromStores(&world.stores, &cursor);
-
-    var matched: usize = 0;
-    while (q.next()) |row| {
-        try testing.expectEqual(e0.id, row.entity);
-        row.c0.x += row.c1.x;
-        matched += 1;
-    }
-    try testing.expectEqual(@as(usize, 1), matched);
-    try testing.expectEqual(@as(f32, 11), world.getComponent(e0, .pos).?.x);
-    try testing.expectEqual(@as(f32, 20), world.getComponent(e1, .pos).?.x);
+    // Invalid sentinel and out-of-bounds IDs
+    try testing.expect(!ents.isAlive(EntityRef.invalid));
+    try testing.expect(ents.deref(EntityRef.invalid) == null);
+    try testing.expect(!ents.isAlive(.{ .id = 99, .gen = 0 }));
+    try testing.expect(ents.deref(.{ .id = 99, .gen = 0 }) == null);
+    try testing.expect(ents.ref(99) == null);
 }
 
 test "access - Group exposes aligned slices with per-field constness and validates bindings" {
