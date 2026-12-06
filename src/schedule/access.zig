@@ -626,7 +626,7 @@ pub fn Group(comptime group_tag: anytype, comptime access_spec: anytype) type {
             var ptrs: StorePtrs = undefined;
             inline for (0..num_fields) |i| {
                 const sname = store_fnames[binding.store_indices[i]];
-                @field(ptrs, std.fmt.comptimePrint("{d}", .{i})) = &@field(world_ptr.stores, sname);
+                ptrs[i] = &@field(world_ptr.stores, sname);
             }
             return init(ptrs, world_ptr.groups.groupSizePtr(binding.group_idx));
         }
@@ -639,13 +639,13 @@ pub fn Group(comptime group_tag: anytype, comptime access_spec: anytype) type {
         pub fn slice(self: Self) Slice {
             const n = self.size();
             var out: Slice = undefined;
-            const first_store = @field(self.store_ptrs, "0");
+            const first_store = self.store_ptrs[0];
             const first_entities = first_store.entities();
             std.debug.assert(n <= first_entities.len);
             out.entities = first_entities[0..n];
 
             inline for (access_names, access_descs, 0..) |fname, D, i| {
-                const store = @field(self.store_ptrs, std.fmt.comptimePrint("{d}", .{i}));
+                const store = self.store_ptrs[i];
                 if (comptime D.is_write) {
                     const vals = store.valuesMut();
                     std.debug.assert(n <= vals.len);

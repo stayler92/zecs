@@ -48,6 +48,13 @@ pub fn validateEntityStoreFieldMessage(comptime Stores: type, comptime field_nam
     return null;
 }
 
+fn isEventQueueType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(T, "is_event_queue") and T.is_event_queue,
+        else => false,
+    };
+}
+
 fn isValidStoreType(comptime FType: type) bool {
     switch (@typeInfo(FType)) {
         .@"struct", .@"union", .@"enum", .@"opaque" => {},
@@ -160,6 +167,48 @@ pub fn World(comptime config: WorldConfig) type {
             std.debug.assert((self.generations.items[ref_to_destroy.id] & 1) == 0);
             self.generations.items[ref_to_destroy.id] +%= 1;
             self.recycled.appendAssumeCapacity(ref_to_destroy.id);
+        }
+
+        /// Destroy all live entities in O(next_entity + stores) time:
+        /// clears every `.entity_store` retaining capacity, resets every
+        /// `FullOwning` group size to `0` with synchronized structural versions
+        /// (zero drift), transitions every live even generation to odd, and
+        /// recycles all slots so stale `EntityRef`s remain invalid across resets.
+        /// Leaves all `.singleton` stores untouched.
+        ///
+        /// OOM-safe: preallocates `recycled` capacity before mutating any state.
+        pub fn clearEntities(self: *Self) std.mem.Allocator.Error!void {
+            std.debug.assert(!self.reservations_active);
+            const total: usize = @intCast(self.next_entity);
+            try self.recycled.ensureTotalCapacity(self.allocator, total);
+
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                if (comptime FType.store_kind == StoreKind.entity_store) {
+                    @field(self.stores, fname).clearRetainingCapacity();
+                }
+            }
+            self.groups.resetAll(&self.stores);
+
+            self.recycled.clearRetainingCapacity();
+            var remaining: usize = total;
+            while (remaining > 0) {
+                remaining -= 1;
+                const id: EntityIdType = @intCast(remaining);
+                if ((self.generations.items[id] & 1) == 0) {
+                    self.generations.items[id] +%= 1;
+                }
+                self.recycled.appendAssumeCapacity(id);
+            }
+        }
+
+        /// Clear every `Singleton(EventQueue(T))` store on `World` retaining capacity.
+        /// Non-event `Singleton` resources and `.entity_store` stores are untouched.
+        pub fn clearEventQueues(self: *Self) void {
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                if (comptime FType.store_kind == StoreKind.singleton and isEventQueueType(FType.Elem)) {
+                    @field(self.stores, fname).getMut().clearRetainingCapacity();
+                }
+            }
         }
 
         pub fn isAlive(self: *const Self, entity_ref: EntityRef) bool {
@@ -819,4 +868,172 @@ test "group: drift detection catches raw store mutation and syncGroups reconcile
     for (g.entities) |eid| {
         try testing.expect(eid == e0.id or eid == e2.id);
     }
+}
+
+test "World - clearEntities resets stores and groups, bumps live generations only, preserves singletons, and rejects ABA" {
+    const MatchCfg = struct { round: u32 = 1 };
+    const ResetStores = struct {
+        pos: SparseSet(Pos),
+        vel: SparseSet(Vel),
+        orphan: SparseSet(i32),
+        cfg: Singleton(MatchCfg),
+    };
+    const ResetWorld = World(.{ .stores = ResetStores, .groups = MoverGroups });
+
+    var world = ResetWorld.init(testing.allocator);
+    defer world.deinit();
+
+    // Empty world clearEntities is a clean no-op
+    try world.clearEntities();
+    try testing.expectEqual(@as(usize, 0), world.groupView(.movers).size());
+    try testing.expect(!world.hasGroupDrift(.movers));
+
+    world.stores.cfg.getMut().round = 7;
+
+    const e0 = try world.createEntity();
+    const e1 = try world.createEntity();
+    const e2 = try world.createEntity();
+    for ([_]EntityRef{ e0, e1, e2 }, 0..) |e, i| {
+        try world.addComponent(e, .pos, .{ .x = @floatFromInt(i), .y = 0 });
+        try world.addComponent(e, .vel, .{ .dx = 1, .dy = 2 });
+        try world.addComponent(e, .orphan, @intCast(i));
+    }
+    // Destroy e1 ahead of clearEntities so we test mixed live + already-dead slots
+    try world.destroyEntity(e1);
+    try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e1.id]);
+
+    const pos_cap_before = world.stores.pos.capacity();
+    try testing.expect(pos_cap_before >= 3);
+
+    try world.clearEntities();
+
+    // All entity stores cleared retaining capacity, groups reset with zero drift, singletons intact
+    try testing.expectEqual(@as(usize, 0), world.stores.pos.count());
+    try testing.expectEqual(@as(usize, 0), world.stores.vel.count());
+    try testing.expectEqual(@as(usize, 0), world.stores.orphan.count());
+    try testing.expectEqual(pos_cap_before, world.stores.pos.capacity());
+    try testing.expectEqual(@as(usize, 0), world.groupView(.movers).size());
+    try testing.expect(!world.hasGroupDrift(.movers));
+    try testing.expectEqual(@as(u32, 7), world.stores.cfg.get().round);
+
+    // Every previously live entity bumped even -> odd; already-dead e1 NOT double-bumped
+    try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e0.id]);
+    try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e1.id]);
+    try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e2.id]);
+    try testing.expect(!world.isAlive(e0));
+    try testing.expect(!world.isAlive(e1));
+    try testing.expect(!world.isAlive(e2));
+    try testing.expect(world.ref(e0.id) == null);
+    try testing.expect(world.ref(e1.id) == null);
+    try testing.expect(world.ref(e2.id) == null);
+
+    // Calling clearEntities a second time is idempotent (no double-bump, no duplicate recycled IDs)
+    try world.clearEntities();
+    try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e0.id]);
+    try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e1.id]);
+    try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e2.id]);
+    try testing.expectEqual(@as(usize, 3), world.recycled.items.len);
+
+    // Newly created entities reuse recycled slots at bumped even generation 2; old refs stay invalid (no ABA)
+    const n0 = try world.createEntity();
+    const n1 = try world.createEntity();
+    const n2 = try world.createEntity();
+    const n3 = try world.createEntity();
+    try testing.expectEqual(@as(EntityIdType, 0), n0.id);
+    try testing.expectEqual(@as(GenerationType, 2), n0.gen);
+    try testing.expectEqual(@as(EntityIdType, 1), n1.id);
+    try testing.expectEqual(@as(GenerationType, 2), n1.gen);
+    try testing.expectEqual(@as(EntityIdType, 2), n2.id);
+    try testing.expectEqual(@as(GenerationType, 2), n2.gen);
+    try testing.expectEqual(@as(EntityIdType, 3), n3.id);
+    try testing.expectEqual(@as(GenerationType, 0), n3.gen);
+    try testing.expect(!world.isAlive(e0));
+    try testing.expect(world.isAlive(n0));
+
+    // Subsequent grouped inserts pack cleanly with zero drift
+    try world.addComponent(n0, .pos, .{ .x = 42, .y = 0 });
+    try world.addComponent(n0, .vel, .{ .dx = 1, .dy = 0 });
+    try testing.expectEqual(@as(usize, 1), world.groupView(.movers).size());
+    try testing.expect(!world.hasGroupDrift(.movers));
+}
+
+test "World - clearEntities OOM leaves world state intact" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var world = GroupWorld.init(failing.allocator());
+    defer world.deinit();
+
+    const e0 = try world.createEntity();
+    const e1 = try world.createEntity();
+    try world.addComponent(e0, .pos, .{ .x = 1, .y = 2 });
+    try world.addComponent(e0, .vel, .{ .dx = 3, .dy = 4 });
+    try world.addComponent(e1, .pos, .{ .x = 5, .y = 6 });
+
+    // Force the next allocation (recycled.ensureTotalCapacity) to fail
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, world.clearEntities());
+
+    // World must be completely untouched
+    try testing.expect(world.isAlive(e0));
+    try testing.expect(world.isAlive(e1));
+    try testing.expectEqual(@as(usize, 2), world.stores.pos.count());
+    try testing.expectEqual(@as(usize, 1), world.groupView(.movers).size());
+    try testing.expect(!world.hasGroupDrift(.movers));
+}
+
+test "World - clearEventQueues clears only EventQueue singletons retaining capacity" {
+    const EventQueue = @import("event/event_queue.zig").EventQueue;
+    const HitEv = struct { damage: u32 };
+    const ScoreEv = struct { delta: i32 };
+    const CustomCache = struct {
+        cleared: usize = 0,
+        entries: u32 = 5,
+
+        pub fn clearRetainingCapacity(self: *@This()) void {
+            self.cleared += 1;
+            self.entries = 0;
+        }
+    };
+
+    const EvStores = struct {
+        pos: SparseSet(Pos),
+        hits: Singleton(EventQueue(HitEv)),
+        scores: Singleton(EventQueue(ScoreEv)),
+        cache: Singleton(CustomCache),
+    };
+    const EvWorld = World(.{ .stores = EvStores });
+
+    var world = EvWorld.init(testing.allocator);
+    defer world.deinit();
+
+    const e = try world.createEntity();
+    try world.addComponent(e, .pos, .{ .x = 1, .y = 2 });
+    try world.stores.hits.getMut().push(world.allocator, .{ .damage = 10 });
+    try world.stores.hits.getMut().push(world.allocator, .{ .damage = 20 });
+    try world.stores.scores.getMut().push(world.allocator, .{ .delta = 1 });
+
+    const hits_cap = world.stores.hits.get().capacity();
+    const scores_cap = world.stores.scores.get().capacity();
+    try testing.expect(hits_cap >= 2);
+    try testing.expect(scores_cap >= 1);
+
+    world.clearEventQueues();
+
+    // EventQueues cleared retaining capacity
+    try testing.expect(world.stores.hits.get().isEmpty());
+    try testing.expect(world.stores.scores.get().isEmpty());
+    try testing.expectEqual(hits_cap, world.stores.hits.get().capacity());
+    try testing.expectEqual(scores_cap, world.stores.scores.get().capacity());
+
+    // Non-event singletons (even those declaring clearRetainingCapacity) and entity stores untouched
+    try testing.expectEqual(@as(usize, 0), world.stores.cache.get().cleared);
+    try testing.expectEqual(@as(u32, 5), world.stores.cache.get().entries);
+    try testing.expectEqual(@as(usize, 1), world.stores.pos.count());
+
+    // Safe no-op on a World declaring zero EventQueue singletons
+    var no_ev_world = TestWorld.init(testing.allocator);
+    defer no_ev_world.deinit();
+    const e0 = try no_ev_world.createEntity();
+    try no_ev_world.addComponent(e0, .health, 42);
+    no_ev_world.clearEventQueues();
+    try testing.expectEqual(@as(Health, 42), no_ev_world.getComponent(e0, .health).?.*);
 }

@@ -47,6 +47,10 @@ pub const EntityReserver = struct {
 
     /// Lock-free atomic reservation of one `EntityRef`. Safe to call concurrently
     /// from multiple worker threads during an active reservation window.
+    ///
+    /// Guarantees uniqueness across concurrent callers, but numeric IDs assigned
+    /// across parallel threads reflect thread arrival order rather than system
+    /// declaration order.
     pub fn reserve(self: *EntityReserver) error{TooManyEntities}!EntityRef {
         if (comptime builtin.mode.runtimeSafety()) {
             std.debug.assert(self.active);
