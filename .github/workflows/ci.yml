@@ -8,7 +8,7 @@ on:
 
 jobs:
   format:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -40,7 +40,7 @@ jobs:
         run: zig build test -Doptimize=ReleaseFast -Denable_logging=true
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     if: always()
     needs: [format, matrix]
     steps:
