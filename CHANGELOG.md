@@ -9,6 +9,16 @@ Pin consumers to a release tag.
 
 ## [Unreleased]
 
+### Added
+
+- Standalone `ecs.join(.{ ... })`, `ecs.joinExclude(.{ ... }, .{ ... })`, and `ecs.JoinIterator` multi-store iterators over `Read`/`Write`/`ReadField`/`WriteField` and `*SparseSet`/`*const SparseSet` with dynamic smallest-driver selection, direct dense indexing on the driver store, and ZST support (`BL-07`).
+- `World.groupSize(.group)` for `*const World` read-only `FullOwning` group size inspection (with runtime-safe drift checks) and `World.destroyAllInStore(.field)` for zero-temp-allocation, OOM-safe, ABA-safe selective entity destruction (`BL-16`).
+- Multi-component bundle spawning via `World.spawn(.{ ... })` (with strong OOM rollback across both fresh and recycled entity slots) and additive `Commands.addBundle(ref, .{ ... })` / `Commands.spawnWithBundle(.{ ... })` with upfront OOM atomicity (`BL-17`).
+
+### Fixed
+
+- `Singleton(T).init(allocator)` now verifies `param_types[0] == std.mem.Allocator` (and guards `init`/`deinit` reflection with `@typeInfo(...) == .@"fn"` and `param_types[1] == std.mem.Allocator`), allowing default-initializable singletons that declare non-allocator convenience constructors (e.g. `pub fn init(seed: u64)`) to initialize cleanly via their default field values (`BL-15`).
+
 ## [1.0.0] — 2026-12-07
 
 First stable release of `zecs` for **Zig 0.17.0**.

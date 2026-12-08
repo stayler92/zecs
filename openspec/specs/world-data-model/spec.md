@@ -135,3 +135,47 @@ Every field of `Config.stores` SHALL declare a comptime `store_kind` of `.entity
 #### Scenario: clearEventQueues is a safe no-op when a World declares no EventQueue singletons
 - **WHEN** `world.clearEventQueues()` is called on a `World` containing no `Singleton(EventQueue(T))` fields
 - **THEN** compilation and execution succeed with no side effects
+
+### Requirement: Const-compatible group member count via World.groupSize()
+`World` SHALL provide `world.groupSize(.group_name)` taking `*const World` (callable on both `*World` and `*const World`) that resolves the declared `FullOwning` group at compile time, asserts zero structural drift in runtime-safe builds, and returns the packed member count.
+
+#### Scenario: groupSize reads packed member count from *const World and tracks mutations
+- **WHEN** a caller invokes `const_world.groupSize(.movers)` on a `*const World` before and after `addComponent`, `removeComponent`, `destroyEntity`, `spawn`, `clearGroup`, and `clearEntities`
+- **THEN** `groupSize(.movers)` returns the exact packed prefix length matching `groupView(.movers).size()` and rejects unknown group tags at compile time
+
+#### Scenario: groupSize enforces drift detection in runtime-safe builds
+- **WHEN** a group-owned `SparseSet` is structurally mutated outside `World` without calling `syncGroups()`, and `world.groupSize(.movers)` is called in a runtime-safe build
+- **THEN** the same structural version drift assertion as `groupView(.movers)` triggers
+
+### Requirement: Selective bulk entity destruction via World.destroyAllInStore()
+`World` SHALL provide `try world.destroyAllInStore(.field)` to destroy every entity currently present in the specified `.entity_store` (whether ungrouped or group-owned), clearing all of each destroyed entity's components across all stores, unpacking affected `FullOwning` groups with zero drift, bumping destroyed generations even-to-odd, and recycling their IDs while leaving non-matching entities and `.singleton` stores untouched.
+
+#### Scenario: destroyAllInStore destroys only entities in the target store and keeps groups aligned
+- **WHEN** a `World` contains entities both inside and outside `.orphan` or a group-owned store `.pos` and the caller invokes `try world.destroyAllInStore(.orphan)` or `try world.destroyAllInStore(.pos)`
+- **THEN** every entity in that store is destroyed across all stores with stale `EntityRef`s invalidated (resisting ABA on recycle), non-matching entities remain alive with intact components, and all `FullOwning` groups remain packed with zero drift
+
+#### Scenario: destroyAllInStore is OOM-safe and a no-op on empty stores
+- **WHEN** `try world.destroyAllInStore(.pos)` is called on an empty store or encounters `OutOfMemory` while preallocating recycled-ID capacity
+- **THEN** an empty store returns cleanly without mutation, and on `OutOfMemory` the world's entities, stores, generations, and groups remain completely unchanged
+
+### Requirement: Ergonomic single-call entity creation via World.spawn()
+`World` SHALL provide `try world.spawn(bundle)` accepting `.{}` or a named-field struct literal whose fields address `.entity_store` fields on `World`, coercing typed values, runtime anonymous struct literals, defaulted fields, nested structs, and ZST `.{}` tags, packing affected `FullOwning` groups, and rolling back completely on `OutOfMemory`.
+
+#### Scenario: World.spawn attaches all bundle components and packs FullOwning groups
+- **WHEN** a caller invokes `try world.spawn(.{ .pos = .{ .x = rx, .y = ry }, .vel = .{ .dx = 1, .dy = 2 }, .active = .{} })` with runtime variables and ZST tags (or `try world.spawn(.{})`)
+- **THEN** the returned `EntityRef` is alive with all specified components inserted (defaulted fields filled) and any completed `FullOwning` group is packed with zero drift
+
+#### Scenario: World.spawn rolls back fresh and recycled entity slots on OutOfMemory
+- **WHEN** any component insertion inside `world.spawn(bundle)` fails with `OutOfMemory` (including after earlier components have already packed a `FullOwning` group)
+- **THEN** all previously inserted components are removed, affected `FullOwning` groups are unpacked with zero drift, and the entity registry (`next_entity`, `generations`, `recycled`) is restored to its exact pre-call state for both fresh and recycled slots
+
+### Requirement: Deferred bundle commands via Commands.addBundle() and Commands.spawnWithBundle()
+`Commands(SubsetStores)` SHALL provide additive `addBundle(entity_ref, bundle)` and `spawnWithBundle(bundle)` methods accepting `.{}` or named-field struct literals targeting entity stores in `SubsetStores` (preserving zero-argument `spawn()`), with strong OOM atomicity that pre-reserves both `ops` and `payload` capacity before mutating buffers or reserving entity IDs.
+
+#### Scenario: addBundle and spawnWithBundle flush typed, runtime anonymous, ZST, and align(16) components
+- **WHEN** a caller records `addBundle` and `spawnWithBundle` (including `.{}` on `Commands(Empty)`) with typed structs, runtime anonymous struct literals, ZST tags, and `align(16)` payloads and flushes into a superset `World`
+- **THEN** all components are applied in emission order, ZST fields push zero payload bytes, and affected `FullOwning` groups pack cleanly
+
+#### Scenario: Commands bundle operations preserve strong OOM atomicity
+- **WHEN** `cmds.addBundle(...)` or `cmds.spawnWithBundle(...)` fails with `OutOfMemory` during either `ops` or `payload` capacity reservation
+- **THEN** `cmds.ops` and `cmds.payload` remain logically unchanged and `spawnWithBundle` does NOT consume any entity ID from the bound `EntityReserver`

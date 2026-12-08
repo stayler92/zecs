@@ -3,6 +3,7 @@ const constants = @import("../entity/constants.zig");
 const EntityRef = constants.EntityRef;
 const EntityReserver = @import("../entity/reserver.zig").EntityReserver;
 const StoreKind = @import("../store/store_kind.zig").StoreKind;
+const bundle_mod = @import("../shared/bundle.zig");
 const log = @import("../log.zig");
 
 pub const OpKind = enum(u8) {
@@ -167,8 +168,7 @@ pub fn Commands(comptime SubsetStores: type) type {
             });
         }
 
-        fn resolveFieldIndex(comptime field: anytype) u16 {
-            const name = @tagName(field);
+        fn resolveFieldIndexByName(comptime name: []const u8) u16 {
             inline for (sub_info.field_names, sub_info.field_types, 0..) |fname, FType, idx| {
                 if (comptime std.mem.eql(u8, fname, name)) {
                     if (comptime FType.store_kind != StoreKind.entity_store) {
@@ -180,9 +180,67 @@ pub fn Commands(comptime SubsetStores: type) type {
             @compileError("Commands: unknown entity store field '" ++ name ++ "' in " ++ @typeName(SubsetStores));
         }
 
+        fn resolveFieldIndex(comptime field: anytype) u16 {
+            return resolveFieldIndexByName(@tagName(field));
+        }
+
         fn FieldElem(comptime field: anytype) type {
             const idx = resolveFieldIndex(field);
             return sub_info.field_types[idx].Elem;
+        }
+
+        const BundleMetrics = struct {
+            total_ops: usize,
+            total_payload_bytes: usize,
+        };
+
+        fn validateAndMeasureBundle(comptime Bundle: type, comptime context: []const u8) BundleMetrics {
+            bundle_mod.validateBundleStruct(Bundle, context);
+            const b_info = @typeInfo(Bundle).@"struct";
+            if (b_info.field_names.len == 0) {
+                return .{
+                    .total_ops = 0,
+                    .total_payload_bytes = 0,
+                };
+            }
+            comptime var total_bytes: usize = 0;
+            inline for (b_info.field_names) |fname| {
+                const idx = resolveFieldIndexByName(fname);
+                const Elem = sub_info.field_types[idx].Elem;
+                total_bytes += @sizeOf(Elem);
+            }
+            return .{
+                .total_ops = b_info.field_names.len,
+                .total_payload_bytes = total_bytes,
+            };
+        }
+
+        fn appendBundleAssumeCapacity(self: *Self, ref: EntityRef, bundle: anytype) void {
+            const b_info = @typeInfo(@TypeOf(bundle)).@"struct";
+            inline for (b_info.field_names) |fname| {
+                const field_idx = comptime resolveFieldIndexByName(fname);
+                const Elem = comptime sub_info.field_types[field_idx].Elem;
+                const size = @sizeOf(Elem);
+                const value: Elem = bundle_mod.coerceComponent(Elem, @field(bundle, fname));
+
+                const offset: u32 = if (comptime size > 0) @intCast(self.payload.items.len) else 0;
+                if (comptime size > 0) {
+                    self.payload.appendSliceAssumeCapacity(std.mem.asBytes(&value));
+                }
+                self.ops.appendAssumeCapacity(.{
+                    .kind = .add,
+                    .field_idx = field_idx,
+                    .entity = ref,
+                    .payload_offset = offset,
+                });
+                log.trace(.commands, "Commands.addBundle(.{s}): queued id={d} gen={d} ({d}B, ops={d})", .{
+                    fname,
+                    ref.id,
+                    ref.gen,
+                    size,
+                    self.ops.items.len,
+                });
+            }
         }
 
         /// Enqueue a deferred component insert/overwrite for `ref`.
@@ -243,6 +301,57 @@ pub fn Commands(comptime SubsetStores: type) type {
                 ref.gen,
                 self.ops.items.len,
             });
+        }
+
+        /// Enqueue deferred component inserts/overwrites for every field in `bundle`.
+        /// Accepts `.{}` (no-op) or a struct literal with named fields matching entity
+        /// stores in `SubsetStores`. Component values accept typed structs and runtime
+        /// anonymous struct literals.
+        ///
+        /// Strong OOM atomicity: reserves capacity for all ops and payload bytes before
+        /// mutating either buffer, so an `OutOfMemory` error leaves `Commands` untouched.
+        pub fn addBundle(
+            self: *Self,
+            entity_ref: EntityRef,
+            bundle: anytype,
+        ) std.mem.Allocator.Error!void {
+            const metrics = comptime validateAndMeasureBundle(@TypeOf(bundle), "Commands.addBundle");
+            if (comptime metrics.total_ops == 0) return;
+
+            const alloc = self.allocator orelse @panic("Commands.addBundle called without a bound allocator");
+            try self.ops.ensureUnusedCapacity(alloc, metrics.total_ops);
+            if (comptime metrics.total_payload_bytes > 0) {
+                try self.payload.ensureUnusedCapacity(alloc, metrics.total_payload_bytes);
+            }
+
+            self.appendBundleAssumeCapacity(entity_ref, bundle);
+        }
+
+        /// Reserve a real `EntityRef` via the bound `EntityReserver` and enqueue deferred
+        /// component inserts for every field in `bundle`.
+        /// Accepts `.{}` (equivalent to `spawn()`) or a struct literal with named fields
+        /// matching entity stores in `SubsetStores`.
+        ///
+        /// Strong OOM atomicity: reserves `ops` and `payload` capacity BEFORE reserving an
+        /// entity ID, so an `OutOfMemory` error never consumes an ID from `EntityReserver`.
+        pub fn spawnWithBundle(
+            self: *Self,
+            bundle: anytype,
+        ) error{ TooManyEntities, OutOfMemory }!EntityRef {
+            const metrics = comptime validateAndMeasureBundle(@TypeOf(bundle), "Commands.spawnWithBundle");
+            if (comptime metrics.total_ops > 0) {
+                const alloc = self.allocator orelse @panic("Commands.spawnWithBundle called without a bound allocator");
+                try self.ops.ensureUnusedCapacity(alloc, metrics.total_ops);
+                if (comptime metrics.total_payload_bytes > 0) {
+                    try self.payload.ensureUnusedCapacity(alloc, metrics.total_payload_bytes);
+                }
+            }
+
+            const entity_ref = try self.spawn();
+            if (comptime metrics.total_ops > 0) {
+                self.appendBundleAssumeCapacity(entity_ref, bundle);
+            }
+            return entity_ref;
         }
     };
 }
@@ -415,4 +524,172 @@ test "Commands - repeated flushes retain capacity with zero leaks" {
         }
     }
     try testing.expectEqual(@as(usize, 5), world.stores.pos.count());
+}
+
+test "Commands - addBundle and spawnWithBundle support typed, runtime anonymous literals, ZSTs, align(16), and group packing" {
+    var world = ClientWorld.init(testing.allocator);
+    defer world.deinit();
+
+    const existing = try world.createEntity();
+
+    var cmds = Commands(SimStores).init(testing.allocator, world.reserver());
+    defer cmds.deinit(testing.allocator);
+
+    var rx: f32 = 10.0;
+    rx += 0.5;
+    var ry: f32 = 20.0;
+    ry += 0.25;
+
+    try cmds.addBundle(existing, .{
+        .pos = .{ .x = rx, .y = ry },
+        .vel = Vel{ .dx = 1, .dy = 2 },
+        .active = .{},
+    });
+
+    const spawned = try cmds.spawnWithBundle(.{
+        .pos = Pos{ .x = 3, .y = 4 },
+        .vel = .{ .dx = rx, .dy = -1 },
+        .active = .{},
+        .aligned = .{ .v = .{ rx, 2, 3, 4 } },
+    });
+
+    // ZST active contributes zero payload bytes
+    const expected_payload = (@sizeOf(Pos) + @sizeOf(Vel)) * 2 + @sizeOf(AlignedVec);
+    try testing.expectEqual(expected_payload, cmds.payload.items.len);
+    try testing.expectEqual(@as(usize, 7), cmds.len());
+
+    try world.flushCommands(&cmds);
+    try testing.expect(cmds.isEmpty());
+
+    try testing.expectEqual(@as(f32, 10.5), world.getComponent(existing, .pos).?.x);
+    try testing.expectEqual(@as(f32, 20.25), world.getComponent(existing, .pos).?.y);
+    try testing.expectEqual(@as(f32, 1), world.getComponent(existing, .vel).?.dx);
+    try testing.expect(world.getComponent(existing, .active) != null);
+
+    try testing.expect(world.isAlive(spawned));
+    try testing.expectEqual(@as(f32, 3), world.getComponent(spawned, .pos).?.x);
+    try testing.expectEqual(@as(f32, 10.5), world.getComponent(spawned, .vel).?.dx);
+    try testing.expectEqual(@as(f32, -1), world.getComponent(spawned, .vel).?.dy);
+    try testing.expect(world.getComponent(spawned, .active) != null);
+    try testing.expectEqual(@as(f32, 10.5), world.getComponent(spawned, .aligned).?.v[0]);
+    try testing.expectEqual(@as(f32, 4), world.getComponent(spawned, .aligned).?.v[3]);
+
+    // Both entities packed cleanly into FullOwning(.{ .pos, .vel })
+    try testing.expectEqual(@as(usize, 2), world.groupSize(.movers));
+    try testing.expect(!world.hasGroupDrift(.movers));
+}
+
+test "Commands - empty bundle .{} works with addBundle and spawnWithBundle including Commands(Empty)" {
+    var world = ClientWorld.init(testing.allocator);
+    defer world.deinit();
+
+    // Commands(SimStores) with empty bundle
+    {
+        var cmds = Commands(SimStores).init(testing.allocator, world.reserver());
+        defer cmds.deinit(testing.allocator);
+
+        const e = try cmds.spawnWithBundle(.{});
+        try cmds.addBundle(e, .{});
+        try testing.expect(cmds.isEmpty());
+        try testing.expectEqual(@as(usize, 0), cmds.payload.items.len);
+
+        try world.flushCommands(&cmds);
+        try testing.expect(world.isAlive(e));
+        try testing.expectEqual(@as(usize, 0), world.stores.pos.count());
+    }
+
+    // Commands(Empty) with empty bundle
+    {
+        var cmds = Commands(Empty).init(testing.allocator, world.reserver());
+        defer cmds.deinit(testing.allocator);
+
+        const e = try cmds.spawnWithBundle(.{});
+        try cmds.addBundle(e, .{});
+        try testing.expect(cmds.isEmpty());
+
+        try world.flushCommands(&cmds);
+        try testing.expect(world.isAlive(e));
+    }
+}
+
+test "Commands - addBundle and spawnWithBundle preserve strong OOM atomicity without consuming entity IDs" {
+    // addBundle OOM leaves ops and payload completely untouched (both ops OOM and payload OOM)
+    {
+        var world = ClientWorld.init(testing.allocator);
+        defer world.deinit();
+        const e = try world.createEntity();
+
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var cmds = Commands(SimStores).init(failing.allocator(), world.reserver());
+        defer cmds.deinit(failing.allocator());
+
+        // Fail on ops allocation (alloc #0)
+        failing.fail_index = failing.alloc_index;
+        try testing.expectError(error.OutOfMemory, cmds.addBundle(e, .{
+            .pos = .{ .x = 1, .y = 2 },
+            .vel = .{ .dx = 3, .dy = 4 },
+        }));
+        try testing.expectEqual(@as(usize, 0), cmds.ops.items.len);
+        try testing.expectEqual(@as(usize, 0), cmds.payload.items.len);
+
+        // Allow ops allocation to succeed, fail on payload allocation (alloc #1)
+        failing.fail_index = failing.alloc_index + 1;
+        try testing.expectError(error.OutOfMemory, cmds.addBundle(e, .{
+            .pos = .{ .x = 1, .y = 2 },
+            .vel = .{ .dx = 3, .dy = 4 },
+        }));
+        try testing.expectEqual(@as(usize, 0), cmds.ops.items.len);
+        try testing.expectEqual(@as(usize, 0), cmds.payload.items.len);
+
+        // Subsequent call with working allocator succeeds cleanly
+        failing.fail_index = std.math.maxInt(usize);
+        try cmds.addBundle(e, .{
+            .pos = .{ .x = 1, .y = 2 },
+            .vel = .{ .dx = 3, .dy = 4 },
+        });
+        try testing.expectEqual(@as(usize, 2), cmds.ops.items.len);
+        try testing.expectEqual(@sizeOf(Pos) + @sizeOf(Vel), cmds.payload.items.len);
+        try world.flushCommands(&cmds);
+        try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+    }
+
+    // spawnWithBundle OOM does NOT consume a reserved entity ID from EntityReserver
+    {
+        var world = ClientWorld.init(testing.allocator);
+        defer world.deinit();
+
+        const e0 = try world.createEntity();
+        try world.destroyEntity(e0); // recycled = [0] (next gen = 2)
+
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var cmds = Commands(SimStores).init(failing.allocator(), world.reserver());
+        defer cmds.deinit(failing.allocator());
+
+        // Fail on ops allocation (alloc #0)
+        failing.fail_index = failing.alloc_index;
+        try testing.expectError(error.OutOfMemory, cmds.spawnWithBundle(.{
+            .pos = .{ .x = 1, .y = 2 },
+            .vel = .{ .dx = 3, .dy = 4 },
+        }));
+        try testing.expectEqual(@as(usize, 0), cmds.ops.items.len);
+        try testing.expectEqual(@as(usize, 0), cmds.payload.items.len);
+
+        // Allow ops allocation to succeed, fail on payload allocation (alloc #1)
+        failing.fail_index = failing.alloc_index + 1;
+        try testing.expectError(error.OutOfMemory, cmds.spawnWithBundle(.{
+            .pos = .{ .x = 1, .y = 2 },
+            .vel = .{ .dx = 3, .dy = 4 },
+        }));
+        try testing.expectEqual(@as(usize, 0), cmds.ops.items.len);
+        try testing.expectEqual(@as(usize, 0), cmds.payload.items.len);
+
+        // Next spawn() must still receive the untouched recycled slot (id=0, gen=2)
+        failing.fail_index = std.math.maxInt(usize);
+        const reserved = try cmds.spawn();
+        try testing.expectEqual(e0.id, reserved.id);
+        try testing.expectEqual(@as(constants.GenerationType, 2), reserved.gen);
+
+        try world.flushCommands(&cmds);
+        try testing.expect(world.isAlive(reserved));
+    }
 }

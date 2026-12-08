@@ -140,6 +140,10 @@ Defines the core ECS component storage primitives (`SparseSet(T)` and `Singleton
 - **WHEN** a `Singleton(T)` wraps a type declaring `deinit()` or `deinit(allocator)` and `singleton.deinit(allocator)` is called
 - **THEN** the inner type's matching `deinit` method is invoked with zero memory leaks
 
+#### Scenario: Default-initializable struct with non-allocator init falls back to default initialization
+- **WHEN** `Singleton(T).init(allocator)` is instantiated for a default-initializable struct `T` that declares a non-allocator `init` constructor (such as `init(seed: u64)`)
+- **THEN** `Singleton(T).init(allocator)` skips the non-matching `init` declaration and initializes `T` with its default field values (`.{}`)
+
 #### Scenario: Uninitializable non-optional type fails at compile time
 - **WHEN** `Singleton(T).init(allocator)` is instantiated for a non-optional `T` that lacks `.empty`, `init(allocator)`, and complete default field values
 - **THEN** compilation fails with a diagnostic directing the author to add defaults, `init`, or use `Singleton(?T)`

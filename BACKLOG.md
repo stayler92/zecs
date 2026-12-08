@@ -2,7 +2,7 @@
 
 Tracked follow-up items so any new session can pick up a self-contained piece of work without re-auditing the repo.
 
-**Current baseline:** `component-storage`, `world-architecture`, `schedule-execution`, `entities-view-and-query-removal`, and `pong-feedback-fixes` are all implemented and archived into [`openspec/specs/`](openspec/specs/). Prepared for `1.0.0` with a stabilized public `ecs` API, comptime-strippable debug logging (`ecs.log`), multi-mode CI matrix, and runnable gameplay examples.
+**Current baseline:** `component-storage`, `world-architecture`, `schedule-execution`, `entities-view-and-query-removal`, and `pong-feedback-fixes` are all implemented and archived into [`openspec/specs/`](openspec/specs/). `1.0.0` is tagged and released with a stabilized public `ecs` API, comptime-strippable debug logging (`ecs.log`), multi-mode CI matrix, runnable gameplay examples, and end-to-end dogfooding across both Pong (`0.3.0`) and Pac-Man + C `raylib` (`1.0.0`).
 
 ---
 
@@ -17,6 +17,11 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 ### BL-02: Dogfood `zecs` in a Real Game (Pong Prototype)
 - **Status:** Done (playable ANSI terminal Pong built on `zecs 0.3.0`)
 - **Outcome:** Validated `World`, `SparseSet(T)` + ZST tags, `Singleton(T)`, `FullOwning` / `Group`, subset-typed `Commands`, `EventQueue(T)` + `EventReader`/`EventWriter`, `Entities`, `FixedClock`, multi-stage `SimSchedule` (ST + MT), strictly read-only `RenderSchedule`, and `Debug`/`ReleaseFast` parity. Surfaced comptime branch-quota scaling (fixed), `World.clearEntities()` (`BL-03`, implemented), `World.clearEventQueues()` (`BL-04` partial, implemented), and parallel `Commands.spawn()` ID determinism (`BL-11`, backlogged for deeper design).
+
+### BL-14: Dogfood `zecs 1.0.0` in a Graphical Game (Pac-Man + C `raylib`)
+- **Status:** Done (classic 28x31 Pac-Man built on `zecs 1.0.0` + C `raylib 6.2` on Zig `0.17.0`)
+- **Outcome:** Validated zero-friction `zig fetch` package integration, headless sim / platform render separation, `MergeStructs` with two disjoint `FullOwning` groups (`movers` + high-churn `timed_fx`), duplicate `Vec2` component fields via `ReadField`/`WriteField` + `FixedClock.alpha()` interpolation, 5 ZST tags + narrow subset `Commands`, conflict-free parallel `.reactions` stage with exact ST-vs-MT parity (600-tick gameplay & simultaneous multi-spawner tests in Debug and `ReleaseFast`), `World.clearEntities()` + `World.clearEventQueues()`, `RenderSchedule.is_read_only` + `.main_thread`, `comptime Schedule.formatPlan()`, and comptime-strippable `ecs.log`.
+- **Backlog impact:** Promoted `BL-07` (`ecs.join`) and surfaced `BL-15`, `BL-16`, and `BL-17` (all four now implemented); confirmed `BL-05`, `BL-08`, and `BL-13` remain low-urgency / YAGNI-gated and `BL-11` is non-blocking for normal gameplay.
 
 ---
 
@@ -37,6 +42,7 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 ### BL-05: Component Teardown / External Handle Lifecycle
 - **Status:** YAGNI-gated
 - **Why:** `Singleton(T)` auto-calls `deinit()` / `deinit(allocator)` on `World.deinit()`, whereas `SparseSet(T)` is strictly POD value storage (`remove`, `destroyEntity`, and `World.deinit` drop values without running callbacks or destructors). Games storing external handles (physics body IDs, GPU buffers/meshes, looping audio voices) or heap slices inside components need either a documented userland `PendingDestroy` tag convention or an opt-in removal/deinit lifecycle mechanism.
+- **Dogfooding note (Pac-Man):** Low urgency for 2D arcade games — keeping GPU (`MazeCache` / `rl.RenderTexture2D`) and audio (`PlatformAudio` / `[8]rl.Sound`) handles outside `World` with explicit dirty-key checks and post-step event draining kept `World` 100% pure-data and headless-testable without hooks. Reactive teardown hooks are primarily valuable when many individual entities own external handles that must be released on `destroyEntity`.
 - **Key files / specs:** `src/store/sparse_set.zig`, `src/world.zig`, `openspec/specs/component-storage/spec.md`.
 
 ### BL-06: Save / Load, Snapshots & Deterministic Rollback
@@ -45,18 +51,19 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 - **Key files / specs:** `src/world.zig`, `src/entity/constants.zig`, `openspec/specs/world-data-model/spec.md`, `openspec/specs/entity-liveness/spec.md`.
 
 ### BL-07: Standalone `ecs.join(...)` Multi-Store Iterator Utility
-- **Status:** YAGNI-gated (deferred during `entities-view-and-query-removal`; **validated YAGNI in Pong** — direct `SparseSet` slice loops + `FullOwning` groups had zero friction)
-- **Why:** Because each `SparseSet` can belong to at most one `FullOwning` group, hub components like `Position` participate in many ungrouped 2–4 component intersections. If hand-rolled `for` loops start suffering from boilerplate or cardinality inversion across gameplay phases, add a pure local ~120-LOC `ecs.join(.{ .pos = pos, .vel = vel }, .{frozen})` helper with named result fields and dynamic smallest-driver selection — requiring **zero** changes to `World`, `Schedule`, or `ConflictGraph`.
-- **Key files / specs:** `src/schedule/access.zig` (consumes existing `Read`/`Write` and `*SparseSet` methods), `openspec/specs/entity-liveness/spec.md`.
+- **Status:** Done (implemented in `src/schedule/join.zig`, exported as `ecs.join`, `ecs.joinExclude`, `ecs.JoinIterator`)
+- **Outcome:** Added pure local `ecs.join(.{ ... })` and `ecs.joinExclude(.{ ... }, .{ ... })` iterators accepting `Read`/`Write`/`ReadField`/`WriteField` and `*SparseSet`/`*const SparseSet` with dynamic smallest-driver selection, direct dense indexing on the driver store, ZST support, and zero changes to `World`, `Schedule`, or `ConflictGraph`. Spec updated in `openspec/specs/entity-liveness/spec.md`.
 
 ### BL-08: Runtime Per-System Profiling Hooks & System Setup Injection
 - **Status:** YAGNI-gated
 - **Why:** `Schedule.formatPlan()` provides static DAG inspection, but there is no runtime per-system timing callback/hook for frame-budget profiling, and `Schedule.init(allocator)` only invokes `System.init()` or `System.init(allocator)` (external setup dependencies currently flow through `RunCtx` or `Singleton`).
+- **Dogfooding note (Pac-Man):** Existing `1.0.0` diagnostics (`comptime Schedule.formatPlan()`, `RenderSchedule.is_read_only`, and `ecs.log` with `compiled_in`, `setLevel`, `asText`) already covered startup schedule inspection and live `F1`/`F3` debug overlays cleanly; runtime per-system profiling hooks and setup injection were not needed.
 - **Key files / specs:** `src/schedule/schedule.zig`, `src/schedule/executor.zig`, `openspec/specs/schedule-runtime/spec.md`.
 
 ### BL-11: Strict ST/MT `EntityRef` ID Determinism under Parallel `Commands.spawn()`
 - **Status:** Open (design exploration needed; surfaced in Pong ST-vs-MT parity tests)
 - **Why:** While `Schedule` flushes `Commands` and merges `EventWriter` buffers in strict system declaration order at stage boundaries, parallel systems in the same stage that both call `cmds.spawn()` race on `World`'s shared lock-free `EntityReserver`. In Pong's `.reactions` stage (`HitFxSystem` ∥ `ScoreAndServeSystem`), every physics value, score, PRNG state, and group size matched bit-for-bit across ST and MT, *except* `MatchState.active_ball.id` (`21` in ST vs `18` in MT).
+- **Dogfooding note (Pac-Man):** Not blocking for gameplay — in Pac-Man's `.reactions` stage (concurrent `PopupSpawnerSystem` ∥ `ParticleFxSpawnerSystem` ∥ `AudioCueSystem`), keeping gameplay logic and `GameState.prng` independent of numeric `EntityRef.id` yielded exact ST-vs-MT parity across 600-tick gameplay and simultaneous multi-spawner tests in both Debug and `ReleaseFast`. Confirms `BL-11` is only needed when callers require deterministic numeric entity IDs for raw-ID replays or lockstep sync.
 - **Design constraint:** Simple per-system placeholder IDs remapped during `flushCommands` cannot rewrite `EntityRef`s that a system immediately stores into a `Singleton` (like `MatchState.active_ball`), another entity's `Target` component, or an `EventWriter`.
 - **Candidate directions to explore:**
   1. Opt-in deterministic spawn mode on `Schedule` / `stage` (adding conflict edges between `uses_commands` systems when strict bit-for-bit ST/MT ID parity is required for lockstep/replays).
@@ -72,8 +79,13 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 ### BL-13: Change Detection / Dirty Tracking
 - **Status:** YAGNI-gated
 - **Why:** Tight pure-data sim loops are usually faster recomputing dense slices directly, but selective sync workloads (GPU instance buffers, spatial hashes / BVHs, UI trees, network delta compression) benefit from processing only entities whose components changed this tick.
+- **Dogfooding note (Pac-Man):** Whole-scene GPU cache invalidation (`MazeCache.ensureBaked(grid, tile_px, flash_white)`) was trivial using explicit dirty-key comparison outside `World`, avoiding per-component dirty-tracking overhead.
 - **Design constraint:** `Write(T).valuesMut()` returns a raw `[]T` for zero-overhead iteration, so automatic per-element write interception would compromise core slice ergonomics. Candidate `zecs`-native shapes: documented userland ZST `Dirty` tag (`SparseSet(struct {})`), coarse store-level change ticks, or an opt-in dirty-bitset sidecar.
 - **Key files / specs:** `src/store/sparse_set.zig`, `src/schedule/access.zig`, `openspec/specs/component-storage/spec.md`, `openspec/specs/system-access/spec.md`.
+
+### BL-17: Multi-Component `World.spawn(.{ ... })` Bundle Sugar
+- **Status:** Done (implemented `World.spawn`, `Commands.addBundle`, `Commands.spawnWithBundle` via `src/shared/bundle.zig`)
+- **Outcome:** Added `World.spawn(.{ ... })` with strong OOM rollback across both fresh and recycled entity slots, plus additive `Commands.addBundle(ref, .{ ... })` and `Commands.spawnWithBundle(.{ ... })` with pre-reserved OOM atomicity (zero consumed `EntityReserver` IDs on OOM, zero breaking changes to 0-arg `Commands.spawn()`). Supports typed values, runtime anonymous struct literals, defaulted fields, nested structs, and ZST tags. Spec updated in `openspec/specs/world-data-model/spec.md`.
 
 ---
 
@@ -86,3 +98,11 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 ### BL-10: Gameplay-Shaped Example (`DeathSystem` + `Target` + `Commands`)
 - **Status:** Done (in `1.0.0` prep)
 - **Outcome:** Added `examples/combat.zig` (wired into `zig build example`) demonstrating `ecs.Entities` target dereferencing, `DeathSystem` with `*ecs.Commands(ecs.Empty)`, `LootDropSystem` with subset-typed `*ecs.Commands(LootStores)`, `EventQueue` stage handoff, ABA-safe generation recycling, and `World.clearEntities()`.
+
+### BL-15: `Singleton(T).init` Comptime Reflection Parameter-Type Check
+- **Status:** Done (fixed in `src/store/singleton.zig`)
+- **Outcome:** Guarded `init`/`deinit` reflection with `@typeInfo(...) == .@"fn"` and `isAllocatorParam` (`?type == std.mem.Allocator`) so default-initializable singletons declaring non-allocator constructors like `init(seed: u64)` fall through cleanly to default field initialization instead of passing `Allocator`. Spec updated in `openspec/specs/component-storage/spec.md`.
+
+### BL-16: `World` Const Group Size & Selective Store Destruction (`groupSize` / `destroyAllInStore`)
+- **Status:** Done (implemented in `src/world.zig`)
+- **Outcome:** Added `World.groupSize(.group)` accepting `*const World` (with runtime-safe drift check) and `World.destroyAllInStore(.field)` with zero temporary allocation, strong OOM safety, ABA-safe generation bumps, and O(1) `FullOwning` group unpacking. Spec updated in `openspec/specs/world-data-model/spec.md`.
