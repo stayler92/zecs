@@ -10,6 +10,7 @@ pub const EntityRef = constants.EntityRef;
 pub const EntityReserver = @import("entity/reserver.zig").EntityReserver;
 const commands_mod = @import("command/commands.zig");
 const group_mod = @import("group/group.zig");
+const bundle_mod = @import("shared/bundle.zig");
 const log = @import("log.zig");
 
 /// Shared zero-field struct. Used as the default `WorldConfig.groups` and for
@@ -213,13 +214,56 @@ pub fn World(comptime config: WorldConfig) type {
                 return error.TooManyEntities;
             }
             const id = self.next_entity;
-            self.next_entity += 1;
             try self.generations.append(self.allocator, 0);
+            self.next_entity += 1;
             log.debug(.world, "World.createEntity: fresh id={d} gen=0 (next_entity={d})", .{
                 id,
                 self.next_entity,
             });
             return .{ .id = id, .gen = 0 };
+        }
+
+        /// Create a new entity and attach every component declared in `bundle` in one call.
+        ///
+        /// `bundle` may be `.{}` (0-component spawn) or a struct literal with named fields
+        /// matching entity stores on `World`. Component values accept both typed structs and
+        /// runtime anonymous struct literals, filling defaulted fields automatically.
+        ///
+        /// Strong OOM rollback: if any component insertion fails (e.g. `OutOfMemory`),
+        /// all previously inserted components are removed, `FullOwning` groups are unpacked,
+        /// and the entity slot (fresh or recycled) is restored to its pre-call state.
+        pub fn spawn(self: *Self, bundle: anytype) !EntityRef {
+            const Bundle = @TypeOf(bundle);
+            comptime bundle_mod.validateBundleStruct(Bundle, "World.spawn");
+            const b_info = @typeInfo(Bundle).@"struct";
+            inline for (b_info.field_names) |fname| {
+                comptime validateEntityStoreFieldName(fname);
+            }
+
+            if (comptime b_info.field_names.len == 0) {
+                return self.createEntity();
+            }
+
+            const was_recycled = self.recycled.items.len > 0;
+            const entity_ref = try self.createEntity();
+            errdefer {
+                self.clearEntityComponents(entity_ref.id);
+                if (was_recycled) {
+                    self.generations.items[entity_ref.id] -%= 1;
+                    self.recycled.appendAssumeCapacity(entity_ref.id);
+                } else {
+                    self.next_entity -= 1;
+                    _ = self.generations.pop();
+                }
+            }
+
+            inline for (b_info.field_names) |fname| {
+                const Elem = @FieldType(Stores, fname).Elem;
+                const value = bundle_mod.coerceComponent(Elem, @field(bundle, fname));
+                try self.insertEntityComponentByName(entity_ref.id, fname, value);
+            }
+
+            return entity_ref;
         }
 
         /// Atomic destroy: unpack/clear components across all entity stores,
@@ -280,6 +324,38 @@ pub fn World(comptime config: WorldConfig) type {
                 cleared_live,
                 total,
             });
+        }
+
+        /// Destroy every entity currently present in entity store `field`, unpacking
+        /// any `FullOwning` groups, clearing all components of each destroyed entity
+        /// across all stores, bumping generations even -> odd, and recycling their IDs.
+        /// Non-matching entities and all `.singleton` stores remain untouched.
+        ///
+        /// OOM-safe: preallocates `recycled` capacity before mutating any state.
+        pub fn destroyAllInStore(self: *Self, comptime field: anytype) std.mem.Allocator.Error!void {
+            std.debug.assert(!self.reservations_active);
+            const name = comptime resolveEntityStoreField(field);
+            const store = &@field(self.stores, name);
+            const n = store.count();
+            if (n == 0) return;
+
+            try self.recycled.ensureUnusedCapacity(self.allocator, n);
+
+            var destroyed: usize = 0;
+            while (store.count() > 0) {
+                const eid = store.entities()[store.count() - 1];
+                if (self.ref(eid)) |entity_ref| {
+                    self.clearEntityComponents(entity_ref.id);
+                    std.debug.assert((self.generations.items[entity_ref.id] & 1) == 0);
+                    self.generations.items[entity_ref.id] +%= 1;
+                    self.recycled.appendAssumeCapacity(entity_ref.id);
+                    destroyed += 1;
+                } else {
+                    // Defensive guard if an unmediated raw store insert left a non-live ID.
+                    self.removeEntityComponentByName(eid, name);
+                }
+            }
+            log.info(.world, "World.destroyAllInStore(.{s}): destroyed {d} entities", .{ name, destroyed });
         }
 
         /// Clear every `Singleton(EventQueue(T))` store on `World` retaining capacity.
@@ -360,11 +436,15 @@ pub fn World(comptime config: WorldConfig) type {
         // Field-tag addressed component helpers (O(1) comptime group maintenance)
         // -------------------------------------------------------------------
 
-        fn resolveEntityStoreField(comptime field: anytype) []const u8 {
-            const name = @tagName(field);
+        fn validateEntityStoreFieldName(comptime name: []const u8) void {
             if (comptime validateEntityStoreFieldMessage(Stores, name)) |msg| {
                 @compileError(msg);
             }
+        }
+
+        fn resolveEntityStoreField(comptime field: anytype) []const u8 {
+            const name = @tagName(field);
+            comptime validateEntityStoreFieldName(name);
             return name;
         }
 
@@ -569,6 +649,19 @@ pub fn World(comptime config: WorldConfig) type {
         // -------------------------------------------------------------------
         // FullOwning group views, clear, drift check, and explicit sync
         // -------------------------------------------------------------------
+
+        /// Return the packed member count of a declared `FullOwning` group.
+        /// Accepts both `*World` and `*const World`.
+        /// In runtime-safe builds, asserts no owned store was structurally
+        /// mutated outside `World` without calling `syncGroups()`.
+        pub fn groupSize(self: *const Self, comptime group: anytype) usize {
+            const name = @tagName(group);
+            const gi = comptime group_mod.findGroupIndexByName(Groups, name) orelse {
+                @compileError("groupSize: unknown group '" ++ name ++ "'");
+            };
+            self.groups.assertNoGroupDrift(&self.stores, gi);
+            return self.groups.groupSizePtr(gi).*;
+        }
 
         /// Temporary view over a declared full-owning group.
         /// In runtime-safe builds, asserts no owned store was structurally
@@ -1181,4 +1274,268 @@ test "World - clearEventQueues clears only EventQueue singletons retaining capac
     try no_ev_world.addComponent(e0, .health, 42);
     no_ev_world.clearEventQueues();
     try testing.expectEqual(@as(Health, 42), no_ev_world.getComponent(e0, .health).?.*);
+}
+
+test "World - groupSize works on *World and *const World across mutations" {
+    var world = GroupWorld.init(testing.allocator);
+    defer world.deinit();
+    const const_world: *const GroupWorld = &world;
+
+    try testing.expectEqual(@as(usize, 0), world.groupSize(.movers));
+    try testing.expectEqual(@as(usize, 0), const_world.groupSize(.movers));
+
+    const e0 = try world.createEntity();
+    const e1 = try world.createEntity();
+    try world.addComponent(e0, .pos, .{ .x = 1, .y = 2 });
+    try testing.expectEqual(@as(usize, 0), const_world.groupSize(.movers));
+    try world.addComponent(e0, .vel, .{ .dx = 3, .dy = 4 });
+    try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+    try testing.expectEqual(@as(usize, 1), const_world.groupSize(.movers));
+
+    try world.addComponent(e1, .pos, .{ .x = 5, .y = 6 });
+    try world.addComponent(e1, .vel, .{ .dx = 7, .dy = 8 });
+    try testing.expectEqual(@as(usize, 2), const_world.groupSize(.movers));
+
+    world.removeComponent(e0, .vel);
+    try testing.expectEqual(@as(usize, 1), const_world.groupSize(.movers));
+
+    try world.destroyEntity(e1);
+    try testing.expectEqual(@as(usize, 0), const_world.groupSize(.movers));
+
+    const e2 = try world.spawn(.{ .pos = .{ .x = 9, .y = 10 }, .vel = .{ .dx = 1, .dy = 1 } });
+    try testing.expect(world.isAlive(e2));
+    try testing.expectEqual(@as(usize, 1), const_world.groupSize(.movers));
+
+    world.clearGroup(.movers);
+    try testing.expectEqual(@as(usize, 0), const_world.groupSize(.movers));
+
+    const e3 = try world.spawn(.{ .pos = .{ .x = 1, .y = 1 }, .vel = .{ .dx = 2, .dy = 2 } });
+    try testing.expect(world.isAlive(e3));
+    try testing.expectEqual(@as(usize, 1), const_world.groupSize(.movers));
+
+    try world.clearEntities();
+    try testing.expectEqual(@as(usize, 0), const_world.groupSize(.movers));
+}
+
+test "World - destroyAllInStore selectively destroys ungrouped and grouped stores with ABA safety" {
+    var world = GroupWorld.init(testing.allocator);
+    defer world.deinit();
+
+    // Empty store is a clean no-op
+    try world.destroyAllInStore(.orphan);
+    try world.destroyAllInStore(.pos);
+    try testing.expectEqual(@as(usize, 0), world.groupSize(.movers));
+
+    // e0: pos + vel + orphan (in movers AND orphan)
+    // e1: pos + vel (in movers only)
+    // e2: orphan only
+    // e3: vel only
+    const e0 = try world.spawn(.{ .pos = .{ .x = 0, .y = 0 }, .vel = .{ .dx = 1, .dy = 0 }, .orphan = @as(i32, 10) });
+    const e1 = try world.spawn(.{ .pos = .{ .x = 1, .y = 0 }, .vel = .{ .dx = 2, .dy = 0 } });
+    const e2 = try world.spawn(.{ .orphan = @as(i32, 20) });
+    const e3 = try world.spawn(.{ .vel = .{ .dx = 3, .dy = 0 } });
+    try testing.expectEqual(@as(usize, 2), world.groupSize(.movers));
+
+    // Destroy all entities in ungrouped store `.orphan` -> destroys e0 and e2; e1 and e3 survive
+    try world.destroyAllInStore(.orphan);
+    try testing.expectEqual(@as(usize, 0), world.stores.orphan.count());
+    try testing.expect(!world.isAlive(e0));
+    try testing.expect(!world.isAlive(e2));
+    try testing.expect(world.deref(e0) == null);
+    try testing.expect(world.deref(e2) == null);
+    try testing.expect(world.isAlive(e1));
+    try testing.expect(world.isAlive(e3));
+    try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+    try testing.expect(!world.hasGroupDrift(.movers));
+    try assertPrefixAligned(&world, 1);
+    try testing.expectEqual(e1.id, world.groupView(.movers).groupSlice().entities[0]);
+
+    // Destroy all entities in group-owned store `.pos` -> destroys e1; e3 survives untouched
+    try world.destroyAllInStore(.pos);
+    try testing.expectEqual(@as(usize, 0), world.stores.pos.count());
+    try testing.expectEqual(@as(usize, 0), world.groupSize(.movers));
+    try testing.expect(!world.hasGroupDrift(.movers));
+    try testing.expect(!world.isAlive(e1));
+    try testing.expect(world.deref(e1) == null);
+    try testing.expect(world.isAlive(e3));
+    try testing.expectEqual(@as(f32, 3), world.getComponent(e3, .vel).?.dx);
+
+    // Recycling destroyed slots bumps even generation and resists ABA with stale refs
+    const r0 = try world.createEntity();
+    const r1 = try world.createEntity();
+    const r2 = try world.createEntity();
+    try testing.expectEqual(@as(GenerationType, 2), r0.gen);
+    try testing.expectEqual(@as(GenerationType, 2), r1.gen);
+    try testing.expectEqual(@as(GenerationType, 2), r2.gen);
+    try testing.expect(!world.isAlive(e0));
+    try testing.expect(!world.isAlive(e1));
+    try testing.expect(!world.isAlive(e2));
+}
+
+test "World - destroyAllInStore OOM leaves world state completely untouched" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var world = GroupWorld.init(failing.allocator());
+    defer world.deinit();
+
+    const e0 = try world.spawn(.{ .pos = .{ .x = 1, .y = 2 }, .vel = .{ .dx = 3, .dy = 4 }, .orphan = @as(i32, 7) });
+    const e1 = try world.spawn(.{ .pos = .{ .x = 5, .y = 6 }, .vel = .{ .dx = 7, .dy = 8 } });
+    try testing.expectEqual(@as(usize, 0), world.recycled.capacity);
+
+    // Force recycled.ensureUnusedCapacity to fail before any mutation
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, world.destroyAllInStore(.pos));
+
+    try testing.expect(world.isAlive(e0));
+    try testing.expect(world.isAlive(e1));
+    try testing.expectEqual(@as(usize, 2), world.stores.pos.count());
+    try testing.expectEqual(@as(usize, 2), world.stores.vel.count());
+    try testing.expectEqual(@as(usize, 1), world.stores.orphan.count());
+    try testing.expectEqual(@as(usize, 2), world.groupSize(.movers));
+    try testing.expect(!world.hasGroupDrift(.movers));
+}
+
+test "World - spawn supports empty bundle, typed/runtime anonymous literals, ZST tags, and group packing" {
+    const ActiveTag = struct {};
+    const Stats = struct { hp: i32 = 100, armor: i32 = 5 };
+    const SpawnStores = struct {
+        pos: SparseSet(Pos),
+        vel: SparseSet(Vel),
+        stats: SparseSet(Stats),
+        active: SparseSet(ActiveTag),
+    };
+    const SpawnWorld = World(.{ .stores = SpawnStores, .groups = MoverGroups });
+
+    var world = SpawnWorld.init(testing.allocator);
+    defer world.deinit();
+
+    const empty_e = try world.spawn(.{});
+    try testing.expect(world.isAlive(empty_e));
+    try testing.expectEqual(@as(usize, 0), world.stores.pos.count());
+    try testing.expectEqual(@as(usize, 0), world.groupSize(.movers));
+
+    var rx: f32 = 10.0;
+    rx += 2.5;
+    var ry: f32 = 20.0;
+    ry += 1.5;
+
+    const full_e = try world.spawn(.{
+        .pos = .{ .x = rx, .y = ry },
+        .vel = Vel{ .dx = -1.0, .dy = 2.0 },
+        .stats = .{ .hp = 75 },
+        .active = .{},
+    });
+
+    try testing.expect(world.isAlive(full_e));
+    try testing.expectEqual(@as(f32, 12.5), world.getComponent(full_e, .pos).?.x);
+    try testing.expectEqual(@as(f32, 21.5), world.getComponent(full_e, .pos).?.y);
+    try testing.expectEqual(@as(f32, -1.0), world.getComponent(full_e, .vel).?.dx);
+    try testing.expectEqual(@as(f32, 2.0), world.getComponent(full_e, .vel).?.dy);
+    try testing.expectEqual(@as(i32, 75), world.getComponent(full_e, .stats).?.hp);
+    try testing.expectEqual(@as(i32, 5), world.getComponent(full_e, .stats).?.armor);
+    try testing.expect(world.getComponent(full_e, .active) != null);
+    try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+    try testing.expect(!world.hasGroupDrift(.movers));
+    try testing.expectEqual(full_e.id, world.groupView(.movers).groupSlice().entities[0]);
+}
+
+test "World - spawn OOM rollback restores fresh and recycled entity slots, stores, and groups" {
+    // Case 1: Fresh entity slot OOM across every allocation point (including after group pack)
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var world = GroupWorld.init(failing.allocator());
+        defer world.deinit();
+
+        const e0 = try world.spawn(.{ .pos = .{ .x = 1, .y = 2 }, .vel = .{ .dx = 3, .dy = 4 } });
+        const next_before = world.next_entity;
+        const gens_before = world.generations.items.len;
+
+        var oom_count: usize = 0;
+        var succeeded = false;
+        var fail_after: usize = 0;
+        while (fail_after < 64) : (fail_after += 1) {
+            failing.fail_index = failing.alloc_index + fail_after;
+            if (world.spawn(.{
+                .pos = .{ .x = 10, .y = 20 },
+                .vel = .{ .dx = 30, .dy = 40 },
+                .orphan = @as(i32, 99),
+            })) |spawned| {
+                succeeded = true;
+                try testing.expectEqual(next_before, spawned.id);
+                try testing.expectEqual(@as(GenerationType, 0), spawned.gen);
+                try testing.expectEqual(@as(usize, 2), world.groupSize(.movers));
+                try testing.expect(!world.hasGroupDrift(.movers));
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                oom_count += 1;
+                try testing.expectEqual(next_before, world.next_entity);
+                try testing.expectEqual(gens_before, world.generations.items.len);
+                try testing.expectEqual(@as(usize, 0), world.recycled.items.len);
+                try testing.expectEqual(@as(usize, 1), world.stores.pos.count());
+                try testing.expectEqual(@as(usize, 1), world.stores.vel.count());
+                try testing.expectEqual(@as(usize, 0), world.stores.orphan.count());
+                try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+                try testing.expect(!world.hasGroupDrift(.movers));
+                try testing.expect(world.isAlive(e0));
+            }
+        }
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(oom_count > 0);
+        try testing.expect(succeeded);
+    }
+
+    // Case 2: Recycled entity slot OOM rollback (after .pos & .vel packed into .movers)
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var world = GroupWorld.init(failing.allocator());
+        defer world.deinit();
+
+        const e0 = try world.spawn(.{ .pos = .{ .x = 1, .y = 2 }, .vel = .{ .dx = 3, .dy = 4 } });
+        const e1 = try world.createEntity();
+        try world.destroyEntity(e1);
+        try testing.expectEqual(@as(usize, 1), world.recycled.items.len);
+        try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e1.id]);
+
+        const next_before = world.next_entity;
+        const gens_before = world.generations.items.len;
+
+        var oom_count: usize = 0;
+        var succeeded = false;
+        var fail_after: usize = 0;
+        while (fail_after < 64) : (fail_after += 1) {
+            failing.fail_index = failing.alloc_index + fail_after;
+            if (world.spawn(.{
+                .pos = .{ .x = 10, .y = 20 },
+                .vel = .{ .dx = 30, .dy = 40 },
+                .orphan = @as(i32, 77),
+            })) |spawned| {
+                succeeded = true;
+                try testing.expectEqual(e1.id, spawned.id);
+                try testing.expectEqual(@as(GenerationType, 2), spawned.gen);
+                try testing.expectEqual(@as(usize, 0), world.recycled.items.len);
+                try testing.expectEqual(@as(usize, 2), world.groupSize(.movers));
+                try testing.expect(!world.hasGroupDrift(.movers));
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                oom_count += 1;
+                try testing.expectEqual(next_before, world.next_entity);
+                try testing.expectEqual(gens_before, world.generations.items.len);
+                try testing.expectEqual(@as(usize, 1), world.recycled.items.len);
+                try testing.expectEqual(e1.id, world.recycled.items[0]);
+                try testing.expectEqual(@as(GenerationType, 1), world.generations.items[e1.id]);
+                try testing.expect(!world.isAlive(e1));
+                try testing.expect(!world.isAlive(.{ .id = e1.id, .gen = 2 }));
+                try testing.expectEqual(@as(usize, 1), world.stores.pos.count());
+                try testing.expectEqual(@as(usize, 1), world.stores.vel.count());
+                try testing.expectEqual(@as(usize, 0), world.stores.orphan.count());
+                try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+                try testing.expect(!world.hasGroupDrift(.movers));
+                try testing.expect(world.isAlive(e0));
+            }
+        }
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(oom_count > 0);
+        try testing.expect(succeeded);
+    }
 }

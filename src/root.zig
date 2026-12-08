@@ -46,6 +46,11 @@ pub const ConflictGraph = @import("schedule/conflict_graph.zig").ConflictGraph;
 pub const Schedule = @import("schedule/schedule.zig").Schedule;
 pub const stage = @import("schedule/schedule.zig").stage;
 
+const join_mod = @import("schedule/join.zig");
+pub const join = join_mod.join;
+pub const joinExclude = join_mod.joinExclude;
+pub const JoinIterator = join_mod.JoinIterator;
+
 pub const log = @import("log.zig");
 pub const LogLevel = log.Level;
 pub const LogCategory = log.Category;
@@ -88,6 +93,9 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
     try std.testing.expect(@hasDecl(Root, "EventWriter"));
     try std.testing.expect(@hasDecl(Root, "ThreadAffinity"));
     try std.testing.expect(@hasDecl(Root, "ConflictGraph"));
+    try std.testing.expect(@hasDecl(Root, "join"));
+    try std.testing.expect(@hasDecl(Root, "joinExclude"));
+    try std.testing.expect(@hasDecl(Root, "JoinIterator"));
     try std.testing.expect(@hasDecl(Root, "log"));
     try std.testing.expect(@hasDecl(Root, "LogLevel"));
     try std.testing.expect(@hasDecl(Root, "LogCategory"));
@@ -124,9 +132,11 @@ test {
     _ = @import("command/commands.zig");
     _ = @import("event/event_queue.zig");
     _ = @import("time/fixed_clock.zig");
+    _ = @import("shared/bundle.zig");
     _ = @import("shared/merge_structs.zig");
     _ = @import("shared/sliding_window.zig");
     _ = @import("schedule/access.zig");
+    _ = @import("schedule/join.zig");
     _ = @import("schedule/conflict_graph.zig");
     _ = @import("schedule/executor.zig");
     _ = @import("schedule/schedule.zig");

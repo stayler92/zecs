@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the even/odd generational entity liveness contract across `World` and `EntityReserver`, `World.ref(id)` handle resolution, the read-only `Entities` schedule system view, and the removal of `Query` and `QueryExclude` iterators in favor of direct `Read`/`Write` and `Group` iteration.
+Defines the even/odd generational entity liveness contract across `World` and `EntityReserver`, `World.ref(id)` handle resolution, the read-only `Entities` schedule system view, the removal of `Query` and `QueryExclude` iterators in favor of direct `Read`/`Write` and `Group` iteration, and the standalone `join` / `joinExclude` multi-store iterator utilities.
 
 ## Requirements
 
@@ -75,3 +75,18 @@ Entity generations SHALL encode liveness in their least significant bit: live en
 #### Scenario: Already-dead recycled slots are not double-bumped or duplicated by clearEntities
 - **WHEN** entities `e0`, `e1`, `e2` are created, `e1` is destroyed via `destroyEntity(e1)` (odd `gen = 1`), and `try world.clearEntities()` is invoked
 - **THEN** `e0` and `e2` transition from even `0` to odd `1`, `e1` remains odd `1`, and subsequent `createEntity()` calls issue distinct entity IDs without duplicating `e1.id`
+
+### Requirement: Standalone join and joinExclude multi-store iterators
+`zecs` SHALL provide standalone `join(includes)` and `joinExclude(includes, excludes)` multi-store intersection iterators (backed by `JoinIterator`) over existing `Read`/`Write`/`ReadField`/`WriteField` views and `*SparseSet`/`*const SparseSet` pointers as a pure local utility requiring zero `Schedule` or `ConflictGraph` changes, while keeping `Query` and `QueryExclude` absent.
+
+#### Scenario: Multi-store join dynamically drives from the smallest store and preserves mutability
+- **WHEN** a caller constructs `join(.{ .pos = write_pos, .vel = read_vel, .hp = &hp_set })` over stores with differing cardinalities
+- **THEN** `JoinIterator` selects the smallest included store as its driver (indexing its dense values directly without a redundant sparse lookup), yields `Entry` values with `entity: EntityIdType`, mutable `*Elem` fields for `Write`/`WriteField`/`*SparseSet`, and read-only `*const Elem` fields for `Read`/`ReadField`/`*const SparseSet`, and immediately returns `null` when any included store is empty
+
+#### Scenario: joinExclude skips entities present in exclusion stores including zero-sized tags
+- **WHEN** a caller invokes `joinExclude(.{ .pos = pos, .vel = vel }, .{ frozen, &dead_set })`
+- **THEN** entities present in any excluded store are skipped, while an empty exclusion tuple `.{}` yields the same intersection as `join`
+
+#### Scenario: Scheduled systems use join and joinExclude without Schedule or ConflictGraph changes
+- **WHEN** a simulation system in `Schedule` and a read-only system in a `RenderSchedule` (`is_read_only == true`) declare standard `Read`/`Write`/`ReadField`/`WriteField` parameters and iterate via `join` or `joinExclude`
+- **THEN** both schedules compile and execute with zero changes to `Schedule` or `ConflictGraph`, `RenderSchedule.is_read_only` remains `true`, and `Query` / `QueryExclude` remain absent from the public API

@@ -19,11 +19,11 @@ pub fn Singleton(comptime T: type) type {
         }
 
         /// Comptime-resolved initialization used by World.init:
-        ///   1. Optional `?U`              -> `null`
-        ///   2. Declares `.empty`          -> `T.empty`
-        ///   3. Declares `init()`/`init(a)`-> calls it
-        ///   4. Default-initializable type -> `.{}`
-        ///   5. Otherwise                  -> `@compileError`
+        ///   1. Optional `?U`                      -> `null`
+        ///   2. Declares `.empty`                  -> `T.empty`
+        ///   3. Declares `init()`/`init(Allocator)`-> calls it
+        ///   4. Default-initializable type         -> `.{}`
+        ///   5. Otherwise                          -> `@compileError`
         pub fn init(allocator: std.mem.Allocator) Self {
             if (comptime @typeInfo(T) == .optional) {
                 return .{ .value = null };
@@ -31,14 +31,12 @@ pub fn Singleton(comptime T: type) type {
             if (comptime isContainer(T) and @hasDecl(T, "empty")) {
                 return .{ .value = T.empty };
             }
-            if (comptime isContainer(T) and @hasDecl(T, "init")) {
+            if (comptime isContainer(T) and @hasDecl(T, "init") and @typeInfo(@TypeOf(T.init)) == .@"fn") {
                 const param_types = @typeInfo(@TypeOf(T.init)).@"fn".param_types;
                 if (comptime param_types.len == 0) {
                     return .{ .value = T.init() };
-                } else if (comptime param_types.len == 1) {
+                } else if (comptime param_types.len == 1 and isAllocatorParam(param_types[0])) {
                     return .{ .value = T.init(allocator) };
-                } else {
-                    @compileError("Singleton(" ++ @typeName(T) ++ "): unsupported init signature; expected init() or init(Allocator)");
                 }
             }
             if (comptime canDefaultInit(T)) {
@@ -74,6 +72,10 @@ fn isContainer(comptime T: type) bool {
     };
 }
 
+fn isAllocatorParam(comptime maybe_param: ?type) bool {
+    return if (maybe_param) |P| P == std.mem.Allocator else false;
+}
+
 fn canDefaultInit(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct" => |info| blk: {
@@ -94,11 +96,11 @@ fn deinitValue(comptime U: type, ptr: *U, allocator: std.mem.Allocator) void {
         }
         return;
     }
-    if (comptime isContainer(U) and @hasDecl(U, "deinit")) {
+    if (comptime isContainer(U) and @hasDecl(U, "deinit") and @typeInfo(@TypeOf(U.deinit)) == .@"fn") {
         const param_types = @typeInfo(@TypeOf(U.deinit)).@"fn".param_types;
         if (comptime param_types.len == 1) {
             ptr.deinit();
-        } else if (comptime param_types.len == 2) {
+        } else if (comptime param_types.len == 2 and isAllocatorParam(param_types[1])) {
             ptr.deinit(allocator);
         } else {
             @compileError("Singleton(" ++ @typeName(U) ++ "): unsupported deinit signature; expected deinit() or deinit(Allocator)");
@@ -194,4 +196,80 @@ test "Singleton - managed init(allocator)/deinit() inner type cleaned up" {
     defer s.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 16), s.get().buf.len);
+}
+
+test "Singleton - default-initializable struct with 1-arg non-allocator init uses defaults" {
+    const GameState = struct {
+        seed: u64 = 7,
+        score: u32 = 0,
+
+        pub fn init(seed: u64) @This() {
+            return .{ .seed = seed, .score = 100 };
+        }
+    };
+
+    var s = Singleton(GameState).init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u64, 7), s.get().seed);
+    try testing.expectEqual(@as(u32, 0), s.get().score);
+}
+
+test "Singleton - default-initializable struct with 2-arg init uses defaults" {
+    const GameState = struct {
+        seed: u64 = 11,
+        level: u8 = 1,
+
+        pub fn init(seed: u64, level: u8) @This() {
+            return .{ .seed = seed, .level = level };
+        }
+    };
+
+    var s = Singleton(GameState).init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u64, 11), s.get().seed);
+    try testing.expectEqual(@as(u8, 1), s.get().level);
+}
+
+test "Singleton - default-initializable struct with anytype init uses defaults" {
+    const GenericInit = struct {
+        value: u32 = 42,
+
+        pub fn init(v: anytype) @This() {
+            return .{ .value = @intCast(v) };
+        }
+    };
+
+    var s = Singleton(GenericInit).init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u32, 42), s.get().value);
+}
+
+test "Singleton - default-initializable struct with non-function init decl uses defaults" {
+    const NonFnInit = struct {
+        pub const init: u32 = 1;
+        value: u32 = 99,
+    };
+
+    var s = Singleton(NonFnInit).init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u32, 99), s.get().value);
+}
+
+test "Singleton - zero-arg init() takes precedence over default field values" {
+    const CustomInit = struct {
+        value: u32 = 10,
+
+        pub fn init() @This() {
+            return .{ .value = 777 };
+        }
+    };
+
+    var s = Singleton(CustomInit).init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u32, 777), s.get().value);
 }

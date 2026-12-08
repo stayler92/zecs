@@ -115,16 +115,17 @@ zig build example
 
 | Piece | Role |
 |-------|------|
-| `World(Config)` / `Empty` | Pure-data unpinned world owning entity registry, uniform stores, `FullOwning` group state, and bulk resets (`clearEntities`, `clearEventQueues`) |
+| `World(Config)` / `Empty` | Pure-data unpinned world owning entity registry, uniform stores, `FullOwning` group state, bundle `spawn`, `groupSize`, and bulk/selective resets (`clearEntities`, `destroyAllInStore`, `clearEventQueues`) |
 | `EntityRef` / `EntityReserver` | Even/odd generational handles (`isAlive`, `deref`, `ref`) + lock-free atomic reservation for parallel spawns |
 | `SparseSet(T)` | Unmanaged paged sparse set (O(1) non-hashing lookup, lazy pages, SoA dense slices, zero-byte ZST tags, strong OOM safety) |
 | `Singleton(T)` | Value-carrying global resource (`Singleton(?T)` for optional) with comptime `init` / `deinit` |
 | `FullOwning` / `Group` | Comptime hook-free packed dense prefix across ≥ 2 `SparseSet` fields (`world.syncGroups()` escape hatch for bulk loads) |
-| `Commands(SubsetStores)` | Subset-typed deferred structural command buffer (`spawn`, `destroy`, `add`, `remove`) flushing into any superset `World` |
+| `Commands(SubsetStores)` | Subset-typed deferred structural command buffer (`spawn`, `spawnWithBundle`, `destroy`, `add`, `addBundle`, `remove`) flushing into any superset `World` |
 | `EventQueue(T)` | Unmanaged multi-reader event queue (`Singleton(EventQueue(T))`) with O(1) `swap()` for double-buffering |
 | `FixedClock` | Pure-logic fixed-timestep accumulator (`f64`), debt clamp, step drain, and render interpolation `alpha()` |
 | `Schedule` / `stage` / `ConflictGraph` | Comptime access-verified multi-stage scheduler with deterministic sync points, `.main_thread` affinity, and ST + MT (`std.Io`) runners |
 | `Read` / `Write` / `ReadSingleton` / `WriteSingleton` | Compiler-enforced system views (`*Field` variants disambiguate duplicate types); `Write` omits structural mutations |
+| `join` / `joinExclude` | Pure local multi-store intersection iterators over `Read`/`Write` views and `*SparseSet` pointers with dynamic smallest-driver selection |
 | `Entities` / `EventReader` / `EventWriter` | Read-only entity liveness view (`isAlive`, `deref`, `ref`) and parallel-safe staged event views |
 | `MergeStructs` / `SlidingWindow` | Comptime struct composition (`SimStores` + `RenderStores`) and fixed-capacity chronological ring |
 | `log` / `LogLevel` / `LogCategory` | Comptime-strippable debug logging (`std.log.scoped(.zecs)`) with runtime level & subsystem category filtering |
