@@ -17,7 +17,7 @@ Follows [SemVer](https://semver.org/) starting at **1.0.0**. Pin consumers to a 
 
 ```zig
 // build.zig.zon — after:
-//   zig fetch --save git+https://github.com/stayler92/zecs#1.0.0
+//   zig fetch --save git+https://github.com/stayler92/zecs#1.1.0
 ```
 
 ```zig
@@ -166,8 +166,8 @@ ecs.log.setCategories(.{ .group = true, .commands = true, .schedule = true });
 ## Versioning
 
 - Follows [SemVer](https://semver.org/) starting at `1.0.0`.
-- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`1.0.0`).
-- `zig fetch --save git+https://github.com/stayler92/zecs#1.0.0`
+- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`1.1.0`).
+- `zig fetch --save git+https://github.com/stayler92/zecs#1.1.0`
 - Do not pin `main` / `develop`.
 
 ## License

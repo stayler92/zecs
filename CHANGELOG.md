@@ -9,6 +9,8 @@ Pin consumers to a release tag.
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-09
+
 ### Added
 
 - Standalone `ecs.join(.{ ... })`, `ecs.joinExclude(.{ ... }, .{ ... })`, and `ecs.JoinIterator` multi-store iterators over `Read`/`Write`/`ReadField`/`WriteField` and `*SparseSet`/`*const SparseSet` with dynamic smallest-driver selection, direct dense indexing on the driver store, and ZST support (`BL-07`).
@@ -144,6 +146,7 @@ Initial extract of the raw ECS from
   an ANSI renderer. Planned for 0.2; see [docs/roadmap.md](docs/roadmap.md).
 - Renderer, game systems, templates, HUD.
 
+[1.1.0]: https://github.com/stayler92/zecs/releases/tag/1.1.0
 [1.0.0]: https://github.com/stayler92/zecs/releases/tag/1.0.0
 [0.3.0]: https://github.com/stayler92/zecs/releases/tag/0.3.0
 [0.2.0]: https://github.com/stayler92/zecs/releases/tag/0.2.0

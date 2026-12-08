@@ -2,7 +2,7 @@
 
 Tracked follow-up items so any new session can pick up a self-contained piece of work without re-auditing the repo.
 
-**Current baseline:** `component-storage`, `world-architecture`, `schedule-execution`, `entities-view-and-query-removal`, and `pong-feedback-fixes` are all implemented and archived into [`openspec/specs/`](openspec/specs/). `1.0.0` is tagged and released with a stabilized public `ecs` API, comptime-strippable debug logging (`ecs.log`), multi-mode CI matrix, runnable gameplay examples, and end-to-end dogfooding across both Pong (`0.3.0`) and Pac-Man + C `raylib` (`1.0.0`).
+**Current baseline:** `component-storage`, `world-architecture`, `schedule-execution`, `entities-view-and-query-removal`, and `pong-feedback-fixes` are all implemented and archived into [`openspec/specs/`](openspec/specs/). `1.1.0` builds on `1.0.0` (stabilized public `ecs` API, comptime-strippable debug logging `ecs.log`, multi-mode CI matrix, runnable gameplay examples, and Pong + Pac-Man dogfooding) with standalone `ecs.join`/`joinExclude`, `Singleton(T).init` reflection parameter checking, `World.groupSize`/`destroyAllInStore`, and `World.spawn`/`Commands` bundle spawning.
 
 ---
 
