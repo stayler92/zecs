@@ -6,6 +6,9 @@ const std = @import("std");
 pub const World = @import("world.zig").World;
 pub const WorldConfig = @import("world.zig").WorldConfig;
 pub const Empty = @import("world.zig").Empty;
+pub const EntityRegistryView = @import("world.zig").EntityRegistryView;
+pub const LoadEntityRegistryError = @import("world.zig").LoadEntityRegistryError;
+pub const SnapshotRestoreError = @import("snapshot.zig").SnapshotRestoreError;
 
 pub const EntityIdType = @import("entity/constants.zig").EntityIdType;
 pub const GenerationType = @import("entity/constants.zig").GenerationType;
@@ -61,6 +64,9 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
     try std.testing.expect(@hasDecl(Root, "World"));
     try std.testing.expect(@hasDecl(Root, "WorldConfig"));
     try std.testing.expect(@hasDecl(Root, "Empty"));
+    try std.testing.expect(@hasDecl(Root, "EntityRegistryView"));
+    try std.testing.expect(@hasDecl(Root, "LoadEntityRegistryError"));
+    try std.testing.expect(@hasDecl(Root, "SnapshotRestoreError"));
     try std.testing.expect(@hasDecl(Root, "MergeStructs"));
     try std.testing.expect(@hasDecl(Root, "EntityIdType"));
     try std.testing.expect(@hasDecl(Root, "GenerationType"));
@@ -123,6 +129,7 @@ test "root - exports generic mechanics without legacy wrappers or device schemas
 test {
     std.testing.refAllDecls(@This());
     _ = @import("world.zig");
+    _ = @import("snapshot.zig");
     _ = @import("entity/constants.zig");
     _ = @import("entity/reserver.zig");
     _ = @import("store/sparse_set.zig");
