@@ -268,6 +268,107 @@ pub fn SparseSet(comptime T: type) type {
             });
         }
 
+        /// Pre-allocate dense storage and any missing sparse pages required to
+        /// replace this store's contents with `src_entities`.
+        ///
+        /// Strong logical OOM safety: on allocation failure, newly allocated
+        /// empty sparse pages (filled with `EMPTY`) remain owned by `self.pages`
+        /// for leak-free cleanup while logical membership, dense slices, and
+        /// `structuralVersion()` stay completely unchanged.
+        pub fn reserveForDenseEntities(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            src_entities: []const EntityIdType,
+        ) std.mem.Allocator.Error!void {
+            try self.entity_ids.ensureTotalCapacity(allocator, src_entities.len);
+            if (!is_zst) try self.values_storage.ensureTotalCapacity(allocator, src_entities.len);
+            if (src_entities.len == 0) return;
+
+            var max_page_idx: usize = 0;
+            for (src_entities) |eid| {
+                std.debug.assert(eid != EMPTY);
+                const page_idx: usize = @intCast(eid >> PAGE_SHIFT);
+                if (page_idx > max_page_idx) max_page_idx = page_idx;
+            }
+
+            if (max_page_idx >= self.pages.items.len) {
+                try self.pages.ensureTotalCapacity(allocator, max_page_idx + 1);
+                const old_len = self.pages.items.len;
+                self.pages.items.len = max_page_idx + 1;
+                @memset(self.pages.items[old_len .. max_page_idx + 1], null);
+            }
+
+            for (src_entities) |eid| {
+                const page_idx: usize = @intCast(eid >> PAGE_SHIFT);
+                if (self.pages.items[page_idx] == null) {
+                    const page = try allocator.create(Page);
+                    @memset(page, EMPTY);
+                    self.pages.items[page_idx] = page;
+                    log.trace(.store, "SparseSet({s}).reserveForDenseEntities: allocated sparse page {d} (dir_len={d})", .{
+                        @typeName(T),
+                        page_idx,
+                        self.pages.items.len,
+                    });
+                }
+            }
+        }
+
+        /// Infallible dense replacement assuming `reserveForDenseEntities` has
+        /// already succeeded for `src_entities` (which must contain unique,
+        /// non-`EMPTY` entity IDs). Preserves exact dense ordering and bumps
+        /// `structural_version`.
+        pub fn commitDenseReplaceAssumeCapacity(
+            self: *Self,
+            src_entities: []const EntityIdType,
+            src_values: []const T,
+        ) void {
+            std.debug.assert(src_entities.len == src_values.len);
+            std.debug.assert(self.entity_ids.capacity >= src_entities.len);
+            if (!is_zst) std.debug.assert(self.values_storage.capacity >= src_values.len);
+
+            const prev_count = self.entity_ids.items.len;
+            for (self.entity_ids.items) |eid| {
+                self.sparseSlotPtr(eid).* = EMPTY;
+            }
+
+            self.entity_ids.items.len = src_entities.len;
+            if (src_entities.len > 0) {
+                @memcpy(self.entity_ids.items, src_entities);
+                if (!is_zst) {
+                    self.values_storage.items.len = src_values.len;
+                    @memcpy(self.values_storage.items, src_values);
+                }
+                for (src_entities, 0..) |eid, dense_idx| {
+                    self.sparseSlotPtr(eid).* = @intCast(dense_idx);
+                }
+            } else {
+                if (!is_zst) self.values_storage.items.len = 0;
+            }
+            self.bumpVersion();
+            log.trace(.store, "SparseSet({s}).commitDenseReplace: count {d}->{d}", .{
+                @typeName(T),
+                prev_count,
+                src_entities.len,
+            });
+        }
+
+        /// Replace this store's contents with an exact copy of `src`, preserving
+        /// exact dense ordering (`entities()` and `values()`) and retaining dense
+        /// capacity and warm sparse pages for zero-allocation steady-state reuse.
+        ///
+        /// Self-copy (`self == src`) is a no-op that does not bump `structural_version`.
+        /// Strong OOM safety: on allocation failure, logical state and
+        /// `structuralVersion()` remain completely unchanged.
+        pub fn copyFrom(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            src: *const Self,
+        ) std.mem.Allocator.Error!void {
+            if (self == src) return;
+            try self.reserveForDenseEntities(allocator, src.entities());
+            self.commitDenseReplaceAssumeCapacity(src.entities(), src.values());
+        }
+
         /// Bulk clear in O(count) time, retaining dense capacity and allocated sparse pages.
         pub fn clearRetainingCapacity(self: *Self) void {
             const prev_count = self.entity_ids.items.len;
@@ -663,5 +764,138 @@ test "SparseSet - many insert/remove cycles across pages" {
     i = 0;
     while (i < 2500) : (i += 2) {
         try testing.expect(!set.contains(i));
+    }
+}
+
+test "SparseSet - copyFrom preserves exact dense order across pages and drops stale entries" {
+    var src: SparseSet(TestValue) = .empty;
+    defer src.deinit(testing.allocator);
+    var dst: SparseSet(TestValue) = .empty;
+    defer dst.deinit(testing.allocator);
+
+    const p0: EntityIdType = 7;
+    const p2: EntityIdType = @intCast(2 * SparseSet(TestValue).PAGE_SIZE + 13);
+    const p4: EntityIdType = @intCast(4 * SparseSet(TestValue).PAGE_SIZE + 5);
+    try src.insert(testing.allocator, p0, 100);
+    try src.insert(testing.allocator, p2, 200);
+    try src.insert(testing.allocator, p4, 400);
+    // Permute dense order to ensure copyFrom preserves exact order, not insertion order.
+    src.swapDense(0, 2);
+
+    // Pre-populate dst with unrelated entries including on another page.
+    const old_id: EntityIdType = @intCast(1 * SparseSet(TestValue).PAGE_SIZE + 9);
+    try dst.insert(testing.allocator, old_id, -1);
+    try dst.insert(testing.allocator, p0, -2);
+
+    const version_before = dst.structuralVersion();
+    try dst.copyFrom(testing.allocator, &src);
+
+    try testing.expectEqualSlices(EntityIdType, src.entities(), dst.entities());
+    try testing.expectEqualSlices(TestValue, src.values(), dst.values());
+    try testing.expect(!dst.contains(old_id));
+    for (src.entities(), 0..) |eid, idx| {
+        try testing.expectEqual(@as(?usize, idx), dst.indexOf(eid));
+        try testing.expectEqual(src.get(eid).?.*, dst.get(eid).?.*);
+    }
+    if (builtin.mode.runtimeSafety()) {
+        try testing.expect(dst.structuralVersion() != version_before);
+    }
+}
+
+test "SparseSet - copyFrom reuses warm capacity and sparse pages with zero allocations" {
+    var src_a: SparseSet(TestValue) = .empty;
+    defer src_a.deinit(testing.allocator);
+    var src_b: SparseSet(TestValue) = .empty;
+    defer src_b.deinit(testing.allocator);
+    var dst: SparseSet(TestValue) = .empty;
+    defer dst.deinit(testing.allocator);
+
+    const p0: EntityIdType = 3;
+    const p3: EntityIdType = @intCast(3 * SparseSet(TestValue).PAGE_SIZE + 2);
+    try src_a.insert(testing.allocator, p0, 11);
+    try src_a.insert(testing.allocator, p3, 22);
+
+    try src_b.insert(testing.allocator, p3, 99);
+    try src_b.insert(testing.allocator, p0 + 1, 77);
+
+    // Warm dst with src_a
+    try dst.copyFrom(testing.allocator, &src_a);
+
+    // Copying src_b (same pages, equal count) must perform zero allocations
+    var zero_alloc: FailingAllocator = .{ .fail_after = 0, .inner = testing.allocator };
+    try dst.copyFrom(zero_alloc.allocator(), &src_b);
+    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_count);
+    try testing.expectEqualSlices(EntityIdType, src_b.entities(), dst.entities());
+    try testing.expectEqualSlices(TestValue, src_b.values(), dst.values());
+    try testing.expect(!dst.contains(p0));
+
+    // Copying empty store also performs zero allocations
+    var empty_src: SparseSet(TestValue) = .empty;
+    defer empty_src.deinit(testing.allocator);
+    try dst.copyFrom(zero_alloc.allocator(), &empty_src);
+    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_count);
+    try testing.expectEqual(@as(usize, 0), dst.count());
+    try testing.expect(!dst.contains(p3));
+}
+
+test "SparseSet - copyFrom supports ZST components and self-copy no-op" {
+    const Tag = struct {};
+    var src: SparseSet(Tag) = .empty;
+    defer src.deinit(testing.allocator);
+    var dst: SparseSet(Tag) = .empty;
+    defer dst.deinit(testing.allocator);
+
+    try src.insert(testing.allocator, 10, .{});
+    try src.insert(testing.allocator, 2050, .{});
+    src.swapDense(0, 1);
+
+    try dst.copyFrom(testing.allocator, &src);
+    try testing.expectEqualSlices(EntityIdType, src.entities(), dst.entities());
+    try testing.expectEqual(@as(usize, 2), dst.values().len);
+    try testing.expectEqual(@as(?usize, 0), dst.indexOf(2050));
+    try testing.expectEqual(@as(?usize, 1), dst.indexOf(10));
+
+    // Self-copy is a no-op with zero allocations and unchanged structuralVersion
+    const version_before = dst.structuralVersion();
+    var zero_alloc: FailingAllocator = .{ .fail_after = 0, .inner = testing.allocator };
+    try dst.copyFrom(zero_alloc.allocator(), &dst);
+    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_count);
+    try testing.expectEqual(version_before, dst.structuralVersion());
+    try testing.expectEqualSlices(EntityIdType, src.entities(), dst.entities());
+}
+
+test "SparseSet - copyFrom maintains strong OOM atomicity across every allocation point" {
+    var src: SparseSet(TestValue) = .empty;
+    defer src.deinit(testing.allocator);
+
+    const p2: EntityIdType = @intCast(2 * SparseSet(TestValue).PAGE_SIZE + 1);
+    const p5: EntityIdType = @intCast(5 * SparseSet(TestValue).PAGE_SIZE + 4);
+    try src.insert(testing.allocator, 10, 100);
+    try src.insert(testing.allocator, p2, 200);
+    try src.insert(testing.allocator, p5, 500);
+
+    for (0..8) |fail_after| {
+        var dst: SparseSet(TestValue) = .empty;
+        defer dst.deinit(testing.allocator);
+
+        try dst.insert(testing.allocator, 1, 42);
+        const version_before = dst.structuralVersion();
+
+        var fail_alloc: FailingAllocator = .{ .fail_after = fail_after, .inner = testing.allocator };
+        const result = dst.copyFrom(fail_alloc.allocator(), &src);
+
+        if (result) |_| {
+            try testing.expectEqualSlices(EntityIdType, src.entities(), dst.entities());
+            try testing.expectEqualSlices(TestValue, src.values(), dst.values());
+            try testing.expect(!dst.contains(1));
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 1), dst.count());
+            try testing.expectEqual(@as(TestValue, 42), dst.get(1).?.*);
+            try testing.expect(!dst.contains(10));
+            try testing.expect(!dst.contains(p2));
+            try testing.expect(!dst.contains(p5));
+            try testing.expectEqual(version_before, dst.structuralVersion());
+        }
     }
 }

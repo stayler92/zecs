@@ -11,11 +11,25 @@ pub const EntityReserver = @import("entity/reserver.zig").EntityReserver;
 const commands_mod = @import("command/commands.zig");
 const group_mod = @import("group/group.zig");
 const bundle_mod = @import("shared/bundle.zig");
+const snapshot_mod = @import("snapshot.zig");
 const log = @import("log.zig");
 
 /// Shared zero-field struct. Used as the default `WorldConfig.groups` and for
 /// `Commands(Empty)` (spawn/destroy-only command buffers).
 pub const Empty = struct {};
+
+/// Read-only view of `World`'s entity registry state for Save/Load serialization.
+pub const EntityRegistryView = struct {
+    next_entity: EntityIdType,
+    generations: []const GenerationType,
+    recycled: []const EntityIdType,
+};
+
+/// Errors returned by `World.loadEntityRegistry`.
+pub const LoadEntityRegistryError = error{
+    OutOfMemory,
+    InvalidEntityRegistry,
+};
 
 /// Comptime configuration for `World(Config)`.
 pub const WorldConfig = struct {
@@ -388,6 +402,135 @@ pub fn World(comptime config: WorldConfig) type {
             return constants.refOfSlice(self.generations.items, id);
         }
 
+        /// Return a read-only view of the entity registry (`next_entity`,
+        /// `generations`, `recycled`) for Save/Load serialization without
+        /// exposing mutable internals.
+        pub fn entityRegistry(self: *const Self) EntityRegistryView {
+            return .{
+                .next_entity = self.next_entity,
+                .generations = self.generations.items,
+                .recycled = self.recycled.items,
+            };
+        }
+
+        /// Validate and install an external entity registry (`generations` and
+        /// optional `recycled` stack) for Save/Load deserialization.
+        ///
+        /// Before mutating any state:
+        /// - Asserts `!self.reservations_active` in runtime-safe builds.
+        /// - Rejects `gens.len > std.math.maxInt(EntityIdType)` (reserving `EMPTY`).
+        /// - When `maybe_recycled` is provided, verifies it forms an exact
+        ///   bijection with every odd-generation (dead) slot in `gens` (in-bounds,
+        ///   odd generation, no duplicates, no missing odd slots).
+        /// - Reserves `self.generations` and `self.recycled` capacities atomically.
+        ///
+        /// On success, clears all `.entity_store` fields retaining capacity,
+        /// resets all `FullOwning` groups to size `0` with synchronized versions
+        /// (zero drift), installs the loaded registry, and leaves all `.singleton`
+        /// stores untouched. Callers can then bulk-insert saved component stores
+        /// and invoke `world.syncGroups()`.
+        ///
+        /// When `maybe_recycled` is `null`, `recycled` is deterministically
+        /// reconstructed in reverse ID order (matching `clearEntities()`, so the
+        /// lowest dead IDs are reused first).
+        pub fn loadEntityRegistry(
+            self: *Self,
+            gens: []const GenerationType,
+            maybe_recycled: ?[]const EntityIdType,
+        ) LoadEntityRegistryError!void {
+            std.debug.assert(!self.reservations_active);
+            if (gens.len > std.math.maxInt(EntityIdType)) {
+                log.warn(.world, "World.loadEntityRegistry: generations len {d} exceeds max entity limit", .{gens.len});
+                return error.InvalidEntityRegistry;
+            }
+
+            var odd_count: usize = 0;
+            for (gens) |g| {
+                if ((g & 1) == 1) odd_count += 1;
+            }
+
+            if (maybe_recycled) |rec| {
+                if (rec.len != odd_count) {
+                    log.warn(.world, "World.loadEntityRegistry: recycled len {d} != odd generation count {d}", .{
+                        rec.len,
+                        odd_count,
+                    });
+                    return error.InvalidEntityRegistry;
+                }
+                if (rec.len > 0) {
+                    const stack_bit_limit = 8192;
+                    if (gens.len <= stack_bit_limit) {
+                        var seen: [stack_bit_limit / 64]u64 = @splat(0);
+                        for (rec) |id| {
+                            if (id >= gens.len or (gens[id] & 1) == 0) {
+                                return error.InvalidEntityRegistry;
+                            }
+                            const word_idx: usize = @intCast(id >> 6);
+                            const mask: u64 = @as(u64, 1) << @as(u6, @intCast(id & 63));
+                            if ((seen[word_idx] & mask) != 0) {
+                                return error.InvalidEntityRegistry;
+                            }
+                            seen[word_idx] |= mask;
+                        }
+                    } else {
+                        var seen = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, gens.len);
+                        defer seen.deinit(self.allocator);
+                        for (rec) |id| {
+                            if (id >= gens.len or (gens[id] & 1) == 0) {
+                                return error.InvalidEntityRegistry;
+                            }
+                            const idx: usize = @intCast(id);
+                            if (seen.isSet(idx)) {
+                                return error.InvalidEntityRegistry;
+                            }
+                            seen.set(idx);
+                        }
+                    }
+                }
+            }
+
+            // Reserve phase: all fallible allocations before any logical mutation.
+            try self.generations.ensureTotalCapacity(self.allocator, gens.len);
+            try self.recycled.ensureTotalCapacity(self.allocator, odd_count);
+
+            // Commit phase: infallible.
+            inline for (stores_info.field_names, stores_info.field_types) |fname, FType| {
+                if (comptime FType.store_kind == StoreKind.entity_store) {
+                    @field(self.stores, fname).clearRetainingCapacity();
+                }
+            }
+            self.groups.resetAll(&self.stores);
+
+            self.generations.items.len = gens.len;
+            if (gens.len > 0 and self.generations.items.ptr != gens.ptr) {
+                std.mem.copyForwards(GenerationType, self.generations.items, gens);
+            }
+            self.next_entity = @intCast(gens.len);
+
+            if (maybe_recycled) |rec| {
+                self.recycled.items.len = rec.len;
+                if (rec.len > 0 and self.recycled.items.ptr != rec.ptr) {
+                    std.mem.copyForwards(EntityIdType, self.recycled.items, rec);
+                }
+            } else {
+                self.recycled.clearRetainingCapacity();
+                var remaining: usize = gens.len;
+                while (remaining > 0) {
+                    remaining -= 1;
+                    const id: EntityIdType = @intCast(remaining);
+                    if ((self.generations.items[id] & 1) == 1) {
+                        self.recycled.appendAssumeCapacity(id);
+                    }
+                }
+            }
+
+            log.info(.world, "World.loadEntityRegistry: loaded next_entity={d}, recycled={d} (explicit={any})", .{
+                self.next_entity,
+                self.recycled.items.len,
+                maybe_recycled != null,
+            });
+        }
+
         /// Open (or reuse an open) lock-free entity reservation window and
         /// return the `*EntityReserver` handle for concurrent `Commands.spawn()`.
         pub fn beginReservations(self: *Self) *EntityReserver {
@@ -704,6 +847,20 @@ pub fn World(comptime config: WorldConfig) type {
         pub fn syncGroups(self: *Self) void {
             log.info(.world, "World.syncGroups: reconciling {d} groups", .{group_count});
             self.groups.syncAll(&self.stores);
+        }
+
+        /// Return an unmanaged, dense-only `Snapshot` type tailored to this `World`.
+        ///
+        /// - Default `MyWorld.Snapshot(.{})` captures the entity registry, all
+        ///   `.entity_store` fields in exact dense order, and all `FullOwning`
+        ///   group sizes, while excluding all `.singleton` fields.
+        /// - `.singletons = .{ .game_state, ... }` opts in POD `.singleton` fields
+        ///   (comptime-checked to reject `deinit`-declaring types).
+        /// - `.exclude_stores = .{ .cache, ... }` opts out derived `.entity_store`
+        ///   fields (cleared retaining capacity on `restore`; partial `FullOwning`
+        ///   group splits are rejected at compile time).
+        pub fn Snapshot(comptime options: anytype) type {
+            return snapshot_mod.WorldSnapshot(Self, options);
         }
     };
 }
@@ -1538,4 +1695,195 @@ test "World - spawn OOM rollback restores fresh and recycled entity slots, store
         try testing.expect(oom_count > 0);
         try testing.expect(succeeded);
     }
+}
+
+test "World - entityRegistry and loadEntityRegistry round-trip preserves EntityRef liveness, LIFO order, groups, and singletons" {
+    const SaveStores = struct {
+        pos: SparseSet(Pos),
+        vel: SparseSet(Vel),
+        score: Singleton(struct { points: u32 = 0 }),
+    };
+    const SaveGroups = struct {
+        movers: FullOwning(.{ .pos, .vel }),
+    };
+    const SaveWorld = World(.{ .stores = SaveStores, .groups = SaveGroups });
+
+    var src = SaveWorld.init(testing.allocator);
+    defer src.deinit();
+
+    const e0 = try src.spawn(.{ .pos = .{ .x = 1, .y = 2 }, .vel = .{ .dx = 3, .dy = 4 } });
+    const e1 = try src.spawn(.{ .pos = .{ .x = 5, .y = 6 } });
+    const e2 = try src.spawn(.{ .pos = .{ .x = 7, .y = 8 }, .vel = .{ .dx = 9, .dy = 10 } });
+    const e3 = try src.createEntity();
+
+    // Destroy in non-sorted order (e3, then e1) so recycled LIFO stack is [3, 1].
+    try src.destroyEntity(e3);
+    try src.destroyEntity(e1);
+    // Recycle once (pops 1 -> gen 2) then destroy e0 (recycled becomes [3, 0]).
+    const e1_reborn = try src.spawn(.{ .pos = .{ .x = 11, .y = 12 }, .vel = .{ .dx = 13, .dy = 14 } });
+    try src.destroyEntity(e0);
+
+    const const_src: *const SaveWorld = &src;
+    const reg = const_src.entityRegistry();
+    try testing.expectEqual(@as(EntityIdType, 4), reg.next_entity);
+    try testing.expectEqual(@as(usize, 4), reg.generations.len);
+    try testing.expectEqualSlices(EntityIdType, &.{ 3, 0 }, reg.recycled);
+
+    // Load into a target World with existing entities and a pre-set singleton.
+    var dst = SaveWorld.init(testing.allocator);
+    defer dst.deinit();
+    dst.stores.score.getMut().points = 999;
+    _ = try dst.spawn(.{ .pos = .{ .x = -1, .y = -1 }, .vel = .{ .dx = -1, .dy = -1 } });
+
+    try dst.loadEntityRegistry(reg.generations, reg.recycled);
+
+    // Existing entity stores were cleared, groups reset with zero drift, singleton untouched.
+    try testing.expectEqual(@as(usize, 0), dst.stores.pos.count());
+    try testing.expectEqual(@as(usize, 0), dst.stores.vel.count());
+    try testing.expectEqual(@as(usize, 0), dst.groupSize(.movers));
+    try testing.expect(!dst.hasGroupDrift(.movers));
+    try testing.expectEqual(@as(u32, 999), dst.stores.score.get().points);
+
+    // Bulk load stores (simulating external deserializer) and reconcile groups.
+    for (src.stores.pos.entities(), src.stores.pos.values()) |eid, val| {
+        try dst.stores.pos.insert(dst.allocator, eid, val);
+    }
+    for (src.stores.vel.entities(), src.stores.vel.values()) |eid, val| {
+        try dst.stores.vel.insert(dst.allocator, eid, val);
+    }
+    dst.syncGroups();
+
+    try testing.expect(!dst.hasGroupDrift(.movers));
+    try testing.expectEqual(@as(usize, 2), dst.groupSize(.movers));
+    try testing.expect(dst.isAlive(e2));
+    try testing.expect(dst.isAlive(e1_reborn));
+    try testing.expect(!dst.isAlive(e0));
+    try testing.expect(!dst.isAlive(e1));
+    try testing.expect(!dst.isAlive(e3));
+    try testing.expectEqual(@as(f32, 11), dst.getComponent(e1_reborn, .pos).?.x);
+
+    // Next createEntity() calls must pop recycled stack in exact LIFO order: 0 (gen 2), then 3 (gen 2).
+    const next_a = try dst.createEntity();
+    const next_b = try dst.createEntity();
+    try testing.expectEqual(EntityRef{ .id = 0, .gen = 2 }, next_a);
+    try testing.expectEqual(EntityRef{ .id = 3, .gen = 2 }, next_b);
+}
+
+test "World - loadEntityRegistry with null recycled reconstructs deterministic reverse-order stack" {
+    var world = GroupWorld.init(testing.allocator);
+    defer world.deinit();
+
+    // Slots: 0=dead(1), 1=live(0), 2=dead(3), 3=live(2), 4=dead(1)
+    const gens = [_]GenerationType{ 1, 0, 3, 2, 1 };
+    try world.loadEntityRegistry(&gens, null);
+
+    const reg = world.entityRegistry();
+    try testing.expectEqual(@as(EntityIdType, 5), reg.next_entity);
+    try testing.expectEqualSlices(GenerationType, &gens, reg.generations);
+    try testing.expectEqualSlices(EntityIdType, &.{ 4, 2, 0 }, reg.recycled);
+
+    try testing.expect(!world.isAlive(.{ .id = 0, .gen = 0 }));
+    try testing.expect(world.isAlive(.{ .id = 1, .gen = 0 }));
+    try testing.expect(world.isAlive(.{ .id = 3, .gen = 2 }));
+
+    // Lowest dead IDs are popped first: 0 (gen 2), 2 (gen 4), 4 (gen 2)
+    try testing.expectEqual(EntityRef{ .id = 0, .gen = 2 }, try world.createEntity());
+    try testing.expectEqual(EntityRef{ .id = 2, .gen = 4 }, try world.createEntity());
+    try testing.expectEqual(EntityRef{ .id = 4, .gen = 2 }, try world.createEntity());
+}
+
+test "World - loadEntityRegistry rejects invalid registries without mutating World (stack and heap bitset paths)" {
+    var world = GroupWorld.init(testing.allocator);
+    defer world.deinit();
+
+    const e0 = try world.spawn(.{ .pos = .{ .x = 4, .y = 5 }, .vel = .{ .dx = 1, .dy = 1 } });
+
+    // 1. Out-of-bounds recycled ID
+    try testing.expectError(
+        error.InvalidEntityRegistry,
+        world.loadEntityRegistry(&.{ 1, 0 }, &.{2}),
+    );
+    // 2. Even (live) generation ID listed in recycled
+    try testing.expectError(
+        error.InvalidEntityRegistry,
+        world.loadEntityRegistry(&.{ 1, 0 }, &.{1}),
+    );
+    // 3. Duplicate ID in recycled (matching odd_count == 2)
+    try testing.expectError(
+        error.InvalidEntityRegistry,
+        world.loadEntityRegistry(&.{ 1, 1, 0 }, &.{ 0, 0 }),
+    );
+    // 4. Missing odd-generation slot (recycled shorter than odd_count)
+    try testing.expectError(
+        error.InvalidEntityRegistry,
+        world.loadEntityRegistry(&.{ 1, 1, 0 }, &.{0}),
+    );
+    // 5. Extra entry when no odd slots exist
+    try testing.expectError(
+        error.InvalidEntityRegistry,
+        world.loadEntityRegistry(&.{ 0, 0 }, &.{0}),
+    );
+
+    // Original world must be completely untouched after all rejections.
+    try testing.expectEqual(@as(EntityIdType, 1), world.entityRegistry().next_entity);
+    try testing.expect(world.isAlive(e0));
+    try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+    try testing.expect(!world.hasGroupDrift(.movers));
+
+    // 6. Heap dynamic-bitset path (> 8192 entities): reject duplicate, then accept valid.
+    const large_n = 9000;
+    const large_gens = try testing.allocator.alloc(GenerationType, large_n);
+    defer testing.allocator.free(large_gens);
+    @memset(large_gens, 0);
+    large_gens[100] = 1;
+    large_gens[8999] = 3;
+
+    try testing.expectError(
+        error.InvalidEntityRegistry,
+        world.loadEntityRegistry(large_gens, &.{ 8999, 8999 }),
+    );
+    try testing.expect(world.isAlive(e0));
+    try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+
+    try world.loadEntityRegistry(large_gens, &.{ 8999, 100 });
+    try testing.expectEqual(@as(EntityIdType, large_n), world.entityRegistry().next_entity);
+    try testing.expectEqualSlices(EntityIdType, &.{ 8999, 100 }, world.entityRegistry().recycled);
+    try testing.expectEqual(@as(usize, 0), world.groupSize(.movers));
+    try testing.expect(!world.hasGroupDrift(.movers));
+}
+
+test "World - loadEntityRegistry maintains strong OOM atomicity" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var world = GroupWorld.init(failing.allocator());
+    defer world.deinit();
+
+    const e0 = try world.spawn(.{ .pos = .{ .x = 9, .y = 9 }, .vel = .{ .dx = 2, .dy = 3 } });
+
+    const new_gens = [_]GenerationType{ 0, 1, 0, 1, 2, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
+    const new_recycled = [_]EntityIdType{ 15, 13, 11, 9, 7, 5, 3, 1 };
+
+    var oom_count: usize = 0;
+    var succeeded = false;
+    var fail_after: usize = 0;
+    while (fail_after < 16) : (fail_after += 1) {
+        failing.fail_index = failing.alloc_index + fail_after;
+        if (world.loadEntityRegistry(&new_gens, &new_recycled)) |_| {
+            succeeded = true;
+            try testing.expectEqual(@as(EntityIdType, new_gens.len), world.entityRegistry().next_entity);
+            try testing.expectEqualSlices(EntityIdType, &new_recycled, world.entityRegistry().recycled);
+            try testing.expectEqual(@as(usize, 0), world.groupSize(.movers));
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            oom_count += 1;
+            try testing.expectEqual(@as(EntityIdType, 1), world.entityRegistry().next_entity);
+            try testing.expect(world.isAlive(e0));
+            try testing.expectEqual(@as(f32, 9), world.getComponent(e0, .pos).?.x);
+            try testing.expectEqual(@as(usize, 1), world.groupSize(.movers));
+            try testing.expect(!world.hasGroupDrift(.movers));
+        }
+    }
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(oom_count > 0);
+    try testing.expect(succeeded);
 }
