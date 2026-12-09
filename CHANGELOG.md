@@ -9,6 +9,14 @@ Pin consumers to a release tag.
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-10
+
+### Added
+
+- Capacity-retaining `SparseSet(T).copyFrom(allocator, src)` preserving exact dense ordering (`entities()` and `values()`), supporting zero-sized components and self-copy no-op, reusing warm capacity and sparse pages with zero allocations, maintaining strong OOM atomicity, and tracking debug `structural_version` (`BL-06`).
+- Dense-only `World.Snapshot(options)` (`src/snapshot.zig`, `ecs.SnapshotRestoreError`) for deterministic rollback rings, undo/redo, and checkpoints: captures the entity registry (`next_entity`, `generations`, exact `recycled` LIFO stack), all `.entity_store` fields by default (zero sparse pages, zero-alloc steady-state `@memcpy`), and `FullOwning` group sizes; excludes `.singleton` fields by default with opt-in `.singletons` (comptime recursive `deinit` rejection) and optional `.exclude_stores` (clear-on-restore with comptime `FullOwning` group-split rejection); enforces `error.EmptySnapshot`, `!reservations_active`, and strong OOM atomicity (`BL-06`).
+- Sanctioned Save/Load entity registry boundary on `World`: read-only `world.entityRegistry()` returning `ecs.EntityRegistryView`, and validated `world.loadEntityRegistry(generations, recycled)` (`ecs.LoadEntityRegistryError`) supporting both explicit LIFO `recycled` slices and `null` deterministic reverse-order reconstruction while clearing entity stores and resetting `FullOwning` groups atomically (`BL-06`).
+
 ## [1.1.0] — 2026-12-09
 
 ### Added

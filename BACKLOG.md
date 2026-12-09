@@ -2,7 +2,7 @@
 
 Tracked follow-up items so any new session can pick up a self-contained piece of work without re-auditing the repo.
 
-**Current baseline:** `component-storage`, `world-architecture`, `schedule-execution`, `entities-view-and-query-removal`, and `pong-feedback-fixes` are all implemented and archived into [`openspec/specs/`](openspec/specs/). `1.1.0` builds on `1.0.0` (stabilized public `ecs` API, comptime-strippable debug logging `ecs.log`, multi-mode CI matrix, runnable gameplay examples, and Pong + Pac-Man dogfooding) with standalone `ecs.join`/`joinExclude`, `Singleton(T).init` reflection parameter checking, `World.groupSize`/`destroyAllInStore`, and `World.spawn`/`Commands` bundle spawning.
+**Current baseline:** `component-storage`, `world-architecture`, `schedule-execution`, `entities-view-and-query-removal`, `pong-feedback-fixes`, and `world-snapshots-and-save-load` are all implemented and archived into [`openspec/specs/`](openspec/specs/). `1.2.0` builds on `1.1.0` with capacity-retaining `SparseSet.copyFrom`, dense-only deterministic `World.Snapshot`, and validated Save/Load entity registry inspection/loading (`World.entityRegistry` / `World.loadEntityRegistry`).
 
 ---
 
@@ -43,12 +43,13 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 - **Status:** YAGNI-gated
 - **Why:** `Singleton(T)` auto-calls `deinit()` / `deinit(allocator)` on `World.deinit()`, whereas `SparseSet(T)` is strictly POD value storage (`remove`, `destroyEntity`, and `World.deinit` drop values without running callbacks or destructors). Games storing external handles (physics body IDs, GPU buffers/meshes, looping audio voices) or heap slices inside components need either a documented userland `PendingDestroy` tag convention or an opt-in removal/deinit lifecycle mechanism.
 - **Dogfooding note (Pac-Man):** Low urgency for 2D arcade games — keeping GPU (`MazeCache` / `rl.RenderTexture2D`) and audio (`PlatformAudio` / `[8]rl.Sound`) handles outside `World` with explicit dirty-key checks and post-step event draining kept `World` 100% pure-data and headless-testable without hooks. Reactive teardown hooks are primarily valuable when many individual entities own external handles that must be released on `destroyEntity`.
+- **Dogfooding note (zecs-net 0.1.0):** Evaluated adding a per-frame destroyed-entity / structural-removal observer log for `ServerNet` despawn detection and rejected it for `zecs` core — `World` has no frame/tick boundary or single-consumer drain ownership, and `SparseSet.remove()` / `World.removeComponent()` are intentionally infallible and non-allocating (a lossy fixed ring would break reliable replication). Scanning `NetEntityMap` + `replicated` is $O(\text{replicated})$ and lossless; optimize `NetEntityMap` storage inside `zecs-net` if it ever profiles hot.
 - **Key files / specs:** `src/store/sparse_set.zig`, `src/world.zig`, `openspec/specs/component-storage/spec.md`.
 
 ### BL-06: Save / Load, Snapshots & Deterministic Rollback
-- **Status:** YAGNI-gated
-- **Why:** `world.syncGroups()` already supports bulk raw `SparseSet` loads, but restoring exact `EntityRef` tables (`next_entity`, `generations`, `recycled`) so persisted cross-entity `EntityRef`s stay valid currently requires touching internal `World` fields directly. Netcode rollback or undo/redo would also benefit from a `World` snapshot/clone API.
-- **Key files / specs:** `src/world.zig`, `src/entity/constants.zig`, `openspec/specs/world-data-model/spec.md`, `openspec/specs/entity-liveness/spec.md`.
+- **Status:** Done (implemented `SparseSet.copyFrom`, `World.Snapshot`, and `World.entityRegistry` / `World.loadEntityRegistry` in `world-snapshots-and-save-load`)
+- **Outcome:** Added capacity-retaining `SparseSet(T).copyFrom(allocator, src)` (exact dense order, ZST support, self-copy no-op, strong OOM atomicity), dense-only `World.Snapshot(options)` (`src/snapshot.zig` with `.singletons` POD opt-in, recursive `deinit` rejection, `.exclude_stores` clear-on-restore with `FullOwning` group-split rejection, zero-alloc steady-state capture/restore, `error.EmptySnapshot`, and strong OOM atomicity), and sanctioned Save/Load entity registry hooks (`EntityRegistryView`, `world.entityRegistry()`, and validated `world.loadEntityRegistry(generations, recycled)` with optional `recycled` reconstruction).
+- **Key files / specs:** `src/snapshot.zig`, `src/world.zig`, `src/store/sparse_set.zig`, `src/root.zig`, `openspec/specs/world-snapshots/spec.md`, `openspec/specs/component-storage/spec.md`, `openspec/changes/archive/2026-12-10-world-snapshots-and-save-load/`.
 
 ### BL-07: Standalone `ecs.join(...)` Multi-Store Iterator Utility
 - **Status:** Done (implemented in `src/schedule/join.zig`, exported as `ecs.join`, `ecs.joinExclude`, `ecs.JoinIterator`)
@@ -64,6 +65,7 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 - **Status:** Open (design exploration needed; surfaced in Pong ST-vs-MT parity tests)
 - **Why:** While `Schedule` flushes `Commands` and merges `EventWriter` buffers in strict system declaration order at stage boundaries, parallel systems in the same stage that both call `cmds.spawn()` race on `World`'s shared lock-free `EntityReserver`. In Pong's `.reactions` stage (`HitFxSystem` ∥ `ScoreAndServeSystem`), every physics value, score, PRNG state, and group size matched bit-for-bit across ST and MT, *except* `MatchState.active_ball.id` (`21` in ST vs `18` in MT).
 - **Dogfooding note (Pac-Man):** Not blocking for gameplay — in Pac-Man's `.reactions` stage (concurrent `PopupSpawnerSystem` ∥ `ParticleFxSpawnerSystem` ∥ `AudioCueSystem`), keeping gameplay logic and `GameState.prng` independent of numeric `EntityRef.id` yielded exact ST-vs-MT parity across 600-tick gameplay and simultaneous multi-spawner tests in both Debug and `ReleaseFast`. Confirms `BL-11` is only needed when callers require deterministic numeric entity IDs for raw-ID replays or lockstep sync.
+- **Dogfooding note (zecs-net 0.1.0):** Not blocking for client-server replication (`NetId` decouples wire identity from local `EntityRef.id`). Remains low-urgency until multi-threaded deterministic lockstep is needed.
 - **Design constraint:** Simple per-system placeholder IDs remapped during `flushCommands` cannot rewrite `EntityRef`s that a system immediately stores into a `Singleton` (like `MatchState.active_ball`), another entity's `Target` component, or an `EventWriter`.
 - **Candidate directions to explore:**
   1. Opt-in deterministic spawn mode on `Schedule` / `stage` (adding conflict edges between `uses_commands` systems when strict bit-for-bit ST/MT ID parity is required for lockstep/replays).
@@ -80,12 +82,19 @@ Tracked follow-up items so any new session can pick up a self-contained piece of
 - **Status:** YAGNI-gated
 - **Why:** Tight pure-data sim loops are usually faster recomputing dense slices directly, but selective sync workloads (GPU instance buffers, spatial hashes / BVHs, UI trees, network delta compression) benefit from processing only entities whose components changed this tick.
 - **Dogfooding note (Pac-Man):** Whole-scene GPU cache invalidation (`MazeCache.ensureBaked(grid, tile_px, flash_white)`) was trivial using explicit dirty-key comparison outside `World`, avoiding per-component dirty-tracking overhead.
+- **Dogfooding note (zecs-net 0.1.0 → 0.2.0):** Remains YAGNI-gated — a global per-tick dirty flag on `SparseSet(T)` is the wrong primitive for multiplayer delta snapshots because clients have differing `last_acked_snapshot_tick` baselines, `Write(T).valuesMut()` exposes raw `[]T`, and manual `markDirty` calls risk silent desyncs. Baseline snapshot ring + value/epsilon diffing inside `zecs-net` solves per-client deltas cleanly without bloating `SparseSet(T)`.
 - **Design constraint:** `Write(T).valuesMut()` returns a raw `[]T` for zero-overhead iteration, so automatic per-element write interception would compromise core slice ergonomics. Candidate `zecs`-native shapes: documented userland ZST `Dirty` tag (`SparseSet(struct {})`), coarse store-level change ticks, or an opt-in dirty-bitset sidecar.
 - **Key files / specs:** `src/store/sparse_set.zig`, `src/schedule/access.zig`, `openspec/specs/component-storage/spec.md`, `openspec/specs/system-access/spec.md`.
 
 ### BL-17: Multi-Component `World.spawn(.{ ... })` Bundle Sugar
 - **Status:** Done (implemented `World.spawn`, `Commands.addBundle`, `Commands.spawnWithBundle` via `src/shared/bundle.zig`)
 - **Outcome:** Added `World.spawn(.{ ... })` with strong OOM rollback across both fresh and recycled entity slots, plus additive `Commands.addBundle(ref, .{ ... })` and `Commands.spawnWithBundle(.{ ... })` with pre-reserved OOM atomicity (zero consumed `EntityReserver` IDs on OOM, zero breaking changes to 0-arg `Commands.spawn()`). Supports typed values, runtime anonymous struct literals, defaulted fields, nested structs, and ZST tags. Spec updated in `openspec/specs/world-data-model/spec.md`.
+
+### BL-18: Comptime Access Bundles / Schema-Driven System Views (`ecs.Views(...)`)
+- **Status:** YAGNI-gated (Low priority; surfaced in `zecs-net 0.1.0`)
+- **Why:** Systems generated from a comptime schema (such as `zecs-net`'s `ClientInterpolateSystem`, generic serializers, or inspector/editor modules) need to access a schema-driven list of `N` component stores, which cannot be expressed as a variable number of Zig `run(...)` parameters and currently forces falling back to an exclusive `world: *World` barrier.
+- **Dogfooding note (zecs-net 0.1.0):** `.net_recv` and `.net_send` already want stage/exclusive barriers, and `.interp` using `world_exclusive` is not currently a bottleneck. Adding a general comptime access bundle (expanding a struct of `Read`/`Write`/`ReadSingleton`/`WriteSingleton`/`Entities` descriptors in `ConflictGraph` the same way `Group` already does, without the `FullOwning` prefix constraint) would unlock non-exclusive parallelism for `.interp` and also give large gameplay systems cleaner parameter grouping with zero runtime overhead.
+- **Key files / specs:** `src/schedule/access.zig`, `src/schedule/conflict_graph.zig`, `src/schedule/schedule.zig`, `openspec/specs/system-access/spec.md`, `openspec/specs/schedule-runtime/spec.md`.
 
 ---
 
