@@ -17,7 +17,7 @@ Follows [SemVer](https://semver.org/) starting at **1.0.0**. Pin consumers to a 
 
 ```zig
 // build.zig.zon — after:
-//   zig fetch --save git+https://github.com/stayler92/zecs#1.1.0
+//   zig fetch --save git+https://github.com/stayler92/zecs#1.2.0
 ```
 
 ```zig
@@ -115,9 +115,9 @@ zig build example
 
 | Piece | Role |
 |-------|------|
-| `World(Config)` / `Empty` | Pure-data unpinned world owning entity registry, uniform stores, `FullOwning` group state, bundle `spawn`, `groupSize`, and bulk/selective resets (`clearEntities`, `destroyAllInStore`, `clearEventQueues`) |
+| `World(Config)` / `Empty` | Pure-data unpinned world owning entity registry, uniform stores, `FullOwning` group state, bundle `spawn`, `groupSize`, `Snapshot`, Save/Load registry hooks (`entityRegistry`, `loadEntityRegistry`), and bulk/selective resets (`clearEntities`, `destroyAllInStore`, `clearEventQueues`) |
 | `EntityRef` / `EntityReserver` | Even/odd generational handles (`isAlive`, `deref`, `ref`) + lock-free atomic reservation for parallel spawns |
-| `SparseSet(T)` | Unmanaged paged sparse set (O(1) non-hashing lookup, lazy pages, SoA dense slices, zero-byte ZST tags, strong OOM safety) |
+| `SparseSet(T)` | Unmanaged paged sparse set (O(1) non-hashing lookup, lazy pages, SoA dense slices, zero-byte ZST tags, capacity-retaining `copyFrom`, strong OOM safety) |
 | `Singleton(T)` | Value-carrying global resource (`Singleton(?T)` for optional) with comptime `init` / `deinit` |
 | `FullOwning` / `Group` | Comptime hook-free packed dense prefix across ≥ 2 `SparseSet` fields (`world.syncGroups()` escape hatch for bulk loads) |
 | `Commands(SubsetStores)` | Subset-typed deferred structural command buffer (`spawn`, `spawnWithBundle`, `destroy`, `add`, `addBundle`, `remove`) flushing into any superset `World` |
@@ -129,6 +129,29 @@ zig build example
 | `Entities` / `EventReader` / `EventWriter` | Read-only entity liveness view (`isAlive`, `deref`, `ref`) and parallel-safe staged event views |
 | `MergeStructs` / `SlidingWindow` | Comptime struct composition (`SimStores` + `RenderStores`) and fixed-capacity chronological ring |
 | `log` / `LogLevel` / `LogCategory` | Comptime-strippable debug logging (`std.log.scoped(.zecs)`) with runtime level & subsystem category filtering |
+
+## Snapshots, Rollback & Save/Load
+
+`World.Snapshot(options)` provides an unmanaged, dense-only snapshot container for deterministic rollback rings, undo/redo stacks, and test checkpoints:
+
+- **Safe by default**: Captures `next_entity`, `generations`, exact `recycled` LIFO stack order, all `.entity_store` fields in exact dense order, and `FullOwning` group prefix sizes; excludes all `.singleton` fields by default.
+- **Zero-alloc steady state**: Stores flat dense arrays (`entity_ids` + `values`) with zero sparse pages, so warmed rollback rings perform pure contiguous `@memcpy` with zero heap allocations on `capture` and `restore`.
+- **Comptime guardrails**: Opt in POD singletons via `.singletons = .{ ... }` (rejects `deinit`-declaring types recursively) and opt out derived cache stores via `.exclude_stores = .{ ... }` (cleared retaining capacity on `restore`; rejects partial `FullOwning` group splits).
+
+```zig
+const RollbackSnap = MyWorld.Snapshot(.{
+    .singletons = .{ .game_state },
+    .exclude_stores = .{ .spatial_cache },
+});
+
+var ring: [64]RollbackSnap = @splat(.empty);
+defer for (&ring) |*s| s.deinit(allocator);
+
+try ring[tick % 64].capture(allocator, &world);
+try ring[target_tick % 64].restore(&world);
+```
+
+For external disk/wire serialization without touching private `World` fields, inspect the registry with `const reg = world.entityRegistry();` (`ecs.EntityRegistryView`), restore it with `try world.loadEntityRegistry(gens, maybe_recycled)` (validating all invariants and clearing entity stores atomically; pass `null` for `recycled` to rebuild deterministically from odd generations), bulk-load your stores, and call `world.syncGroups()`.
 
 ## Debug logging
 
@@ -160,14 +183,14 @@ ecs.log.setCategories(.{ .group = true, .commands = true, .schedule = true });
 
 ## Specifications & Backlog
 
-- Durable behavioral specs live in [`openspec/specs/`](openspec/specs/) (`component-storage`, `world-data-model`, `event-and-clock`, `system-access`, `schedule-runtime`, `entity-liveness`).
+- Durable behavioral specs live in [`openspec/specs/`](openspec/specs/) (`component-storage`, `world-data-model`, `world-snapshots`, `event-and-clock`, `system-access`, `schedule-runtime`, `entity-liveness`).
 - Upcoming work and YAGNI-gated follow-ups are tracked in [`BACKLOG.md`](BACKLOG.md).
 
 ## Versioning
 
 - Follows [SemVer](https://semver.org/) starting at `1.0.0`.
-- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`1.1.0`).
-- `zig fetch --save git+https://github.com/stayler92/zecs#1.1.0`
+- Tags are `MAJOR.MINOR.PATCH` with **no `v` prefix** (`1.2.0`).
+- `zig fetch --save git+https://github.com/stayler92/zecs#1.2.0`
 - Do not pin `main` / `develop`.
 
 ## License
